@@ -19,4 +19,8 @@ __all__ = ["MainWindow", "Session", "run_gui"]
 
 
 if __name__ == "__main__":
+    if "--self-test" in sys.argv:
+        from misery.main import self_test
+
+        raise SystemExit(self_test())
     raise SystemExit(run_gui())

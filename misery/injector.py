@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from . import bytecode, offsets
+from . import bytecode, offsets, signer
 from .instance import Instance
 from .memory import Memory
 from . import window as win
@@ -142,6 +142,7 @@ class Injector:
         return "task.spawn(function()\n" + init + "\nend)\n" + locale
 
     def prepare_payload(self) -> bytes:
+        signer.set_client_context(self, offsets.CLIENT_VERSION)
         chunk = self.build_chunk()
         return bytecode.prepare(chunk)
 

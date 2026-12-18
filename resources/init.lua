@@ -1403,6 +1403,27 @@ end
 
 env.dumpstring = env.getscriptbytecode
 
+-- external decompiler: raw bytecode is pulled from the process and posted to
+-- the Konstant endpoints by the host, never compiled into the game client
+env.decompile = function(target)
+    assert(typeof(target) == "Instance", "invalid argument #1 to 'decompile' (Instance expected)")
+    return with_pointer(target, function(guid)
+        return rserver("c=dc&g=" .. url_encode(guid), nil, 120000)
+    end)
+end
+
+env.decompile_script = env.decompile
+env.getscriptsource = env.decompile
+
+env.disassemble = function(target)
+    assert(typeof(target) == "Instance", "invalid argument #1 to 'disassemble' (Instance expected)")
+    return with_pointer(target, function(guid)
+        return rserver("c=da&g=" .. url_encode(guid), nil, 120000)
+    end)
+end
+
+env.disassemble_script = env.disassemble
+
 -- decoded string constants from a script's authentic bytecode (animation ids,
 -- asset ids, ...). the client's container is RSB1 + zstd, decoded server-side.
 env.getscriptstrings = function(target)

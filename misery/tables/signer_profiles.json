@@ -1,0 +1,23 @@
+{
+  "profiles": [
+    {
+      "name": "lfdyn-0.742.0.7421053",
+      "version": "0.742.0.7421053",
+      "key": "0x74171870",
+      "marker": "32c46a01",
+      "minimum_payload": 1024,
+      "maximum_payload": 67108864,
+      "trailer_size": 24,
+      "base_url": "https://raw.githubusercontent.com/lfdyn/RobloxBytecodeSigner/main/tables/",
+      "sha256": "802562a7dff033051ddcab94df14983a6e89266592fc04549d240cc1f663552e",
+      "priority": 80,
+      "source": "lfdyn",
+      "native": {
+        "verify_rva": "0x4239ae0",
+        "destroy_string_rva": "0x722920",
+        "key_rva": "0x6454adc",
+        "load_entry": "4053565741544155415641574881ec400100"
+      }
+    }
+  ]
+}

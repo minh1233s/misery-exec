@@ -1,0 +1,6 @@
+PySide6==6.12.1
+blake3==1.0.11
+cryptography==50.0.2
+lz4==4.4.5
+xxhash==4.1.0
+zstandard==0.25.0

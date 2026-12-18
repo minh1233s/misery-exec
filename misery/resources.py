@@ -33,6 +33,24 @@ def package_path(relative: str) -> Path | None:
     return None
 
 
+def directory_path(relative: str) -> Path | None:
+    """Return a real path for a directory inside the ``misery`` package."""
+    parts = relative.replace("\\", "/").strip("/").split("/")
+    try:
+        node = _resources.files("misery")
+        for part in parts:
+            node = node / part
+        if node.is_dir():
+            context = _resources.as_file(node)
+            path = Path(context.__enter__())
+            # Keep onefile extractions alive for the process lifetime.
+            _KEEPALIVE.append(context)
+            return path
+    except Exception:
+        pass
+    return None
+
+
 def external_path(relative: str) -> Path | None:
     """Return a real path for data shipped next to the executable/project."""
     relative = relative.replace("\\", "/").strip("/")
@@ -55,6 +73,32 @@ def external_path(relative: str) -> Path | None:
         candidates.append(argv_dir / relative)
     for candidate in candidates:
         if candidate.is_file():
+            return candidate
+    return None
+
+
+def external_directory(relative: str) -> Path | None:
+    """Return a directory shipped next to the executable/project."""
+    relative = relative.replace("\\", "/").strip("/")
+    here = Path(__file__).resolve().parent
+    exe_dir = Path(sys.executable).resolve().parent
+    candidates = [
+        here / relative,
+        here.parent / relative,
+        exe_dir / "misery" / relative,
+        exe_dir / relative,
+    ]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "misery" / relative)
+        candidates.append(Path(meipass) / relative)
+    argv0 = getattr(sys, "argv", [""])[0]
+    if argv0:
+        argv_dir = Path(argv0).resolve().parent
+        candidates.append(argv_dir / "misery" / relative)
+        candidates.append(argv_dir / relative)
+    for candidate in candidates:
+        if candidate.is_dir():
             return candidate
     return None
 

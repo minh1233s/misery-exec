@@ -1,53 +1,63 @@
-"""Pure-Python port of misery's Roblox bytecode signer.
+"""Pure-Python port of lfdyn/RobloxBytecodeSigner.
+
+Source: https://github.com/lfdyn/RobloxBytecodeSigner
 
 The Roblox client validates a 24-byte trailer appended to Luau bytecode:
 
     signature[16] | (signature ^ key)[0:4] | (signature ^ marker)[0:4]
 
-where ``signature`` is a 128-bit preimage of a 96-bit digest of the bytecode
-under a quadratic map over GF(2).  The tables that define the map live in
-``tables/signer_tables.bin`` (converted from the client's tables).
+where ``signature`` is a 128-bit preimage of a 96-bit BLAKE3 digest of the
+bytecode under a quadratic map over GF(2).  The tables that define the map are
+the four ``signature-*.bin`` files from the upstream package; this repo ships
+them concatenated as ``tables/signer_tables.bin``.  Both layouts are accepted.
 
-Everything here is plain Python integer/bit arithmetic; there is no native
-code involved beyond the optional ``blake3`` package dependency.
+Version profiles are resolved at runtime by :mod:`misery.signer_profiles`; the
+same solver signs every client build for which a profile and tables exist.
+Everything here is plain Python integer/bit arithmetic; there is no native code
+beyond the optional ``blake3`` dependency.
 """
 
 from __future__ import annotations
 
 import hashlib
-import io
 import os
 import pickle
-import struct
+import random
 import tempfile
 from pathlib import Path
 
-from .resources import package_path
+from . import signer_profiles as profiles
 
 try:
     import blake3 as _blake3
 except Exception:  # pragma: no cover - fallback is slower but dependency free
     _blake3 = None
 
-PROFILE_KEY = 0x74171870
-PROFILE_MARKER = bytes((0x32, 0xC4, 0x6A, 0x01))
+PROFILE_VERSION = profiles.LEGACY_VERSION
+PROFILE_KEY = profiles.LEGACY_KEY
+PROFILE_MARKER = profiles.LEGACY_MARKER
+PROFILE_NATIVE_VERIFY = profiles.LEGACY_NATIVE["verify_rva"]
+PROFILE_NATIVE_DESTROY_STRING = profiles.LEGACY_NATIVE["destroy_string_rva"]
+PROFILE_NATIVE_KEY = profiles.LEGACY_NATIVE["key_rva"]
+PROFILE_NATIVE_LOAD_ENTRY = profiles.LEGACY_NATIVE["load_entry"]
 TRAILER_SIZE = 24
-MINIMUM_PAYLOAD = 0
+MINIMUM_PAYLOAD = 1024
 MAXIMUM_PAYLOAD = 64 * 1024 * 1024
-
-_TABLES_PATH = (
-    package_path("tables/signer_tables.bin")
-    or (Path(__file__).resolve().parent / "tables" / "signer_tables.bin")
-)
 
 _CONSTANT_OFFSET = 0
 _LINEAR_A_OFFSET = 16
 _LINEAR_B_OFFSET = 16 + 65536
 _QUADRATIC_OFFSET = 16 + 65536 + 65536
+_EXPECTED_TABLE_SIZE = profiles.EXPECTED_TABLE_SIZE
 
 _MASK64 = (1 << 64) - 1
 _MASK96 = (1 << 96) - 1
 _MASK128 = (1 << 128) - 1
+
+
+def _table_bytes(profile=None) -> bytes:
+    """Return validated signing tables for the selected profile."""
+    return profiles.table_bytes(profile)
 
 
 def _parse_entry(data: bytes, offset: int) -> int:
@@ -124,11 +134,25 @@ class _Layer:
 
 
 class Solver:
-    def __init__(self, tables_path: Path = _TABLES_PATH) -> None:
-        data = tables_path.read_bytes()
-        if len(data) < _QUADRATIC_OFFSET + 245760 * 16:
-            raise ValueError("signer table blob is truncated")
-
+    def __init__(
+        self,
+        tables_path: Path | None = None,
+        profile: profiles.SignerProfile | None = None,
+    ) -> None:
+        if tables_path is not None:
+            if profile is None:
+                profile = profiles.SignerProfile(
+                    name=str(tables_path),
+                    version=profiles.LEGACY_VERSION,
+                    key=profiles.LEGACY_KEY,
+                    marker=profiles.LEGACY_MARKER,
+                    tables_path=tables_path,
+                    source="explicit",
+                )
+            data = profiles.table_bytes(profile)
+        else:
+            data = _table_bytes(profile)
+        self.profile = profile or profiles.active_profile()
         self.m_constant = _parse_entry(data, _CONSTANT_OFFSET)
         self.m_linear_a = _parse_table(data, _LINEAR_A_OFFSET, 4096)
         self.m_linear_b = _parse_table(data, _LINEAR_B_OFFSET, 4096)
@@ -138,6 +162,15 @@ class Solver:
         self.m_quadratic = [0] * (128 * 128)
         self.m_layers: list[_Layer] = []
         self._finalize_init()
+
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        state.pop("profile", None)
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self.profile = None
 
     def _byte_term(self, index: int, value: int) -> int:
         if not value:
@@ -165,6 +198,12 @@ class Solver:
                     ]
                 self.m_quadratic[left * 128 + right] = coefficient
                 self.m_quadratic[right * 128 + left] = coefficient
+
+        rng = random.Random(0xA17E)
+        for _ in range(64):
+            value = rng.getrandbits(128)
+            if self.evaluate(value) != self.polynomial(value):
+                raise RuntimeError("signer tables do not match the quadratic model")
         self._prepare()
 
     def evaluate(self, value: int) -> int:
@@ -211,23 +250,15 @@ class Solver:
             ]
 
             equations = _Basis()
-            # rows[output][left] is a 128-bit vector over `right`
-            rows = [[0] * 96 for _ in range(128)]
-            for left in range(128):
-                left_rows = rows[left]
-                base = left * 128
-                for right in range(128):
-                    entry = projected[base + right]
-                    if not entry:
-                        continue
-                    bit_index = 0
-                    while entry:
-                        low = entry & -entry
-                        bit_index = low.bit_length() - 1
-                        left_rows[bit_index] |= 1 << right
-                        entry ^= low
-                for output in range(96):
-                    equations.insert(left_rows[output])
+            # upstream builds one row per output bit, indexed by input bits
+            for output in range(96):
+                for left in range(128):
+                    row = 0
+                    base = left * 128
+                    for right in range(128):
+                        if (projected[base + right] >> output) & 1:
+                            row |= 1 << right
+                    equations.insert(row)
 
             kernel = equations.kernel()
             expanded = images.copy()
@@ -272,15 +303,12 @@ class Solver:
         return value & _MASK128
 
 
-_SOLVER: Solver | None = None
-_SOLVER_CACHE_PATH = (
+_SOLVERS: dict[str, Solver] = {}
+_SOLVER_CACHE_DIR = (
     Path(os.environ.get("LOCALAPPDATA") or Path.home())
-    / "misery"
-    / "cache"
-    / "signer_solver.pkl"
+    / "misery" / "cache" / "signers"
 )
-_SOLVER_CACHE_VERSION = 1
-_TABLES_SHA256: str | None = None
+_SOLVER_CACHE_VERSION = 3
 
 _ALLOWED_PICKLE_CLASSES = {
     "Solver": Solver,
@@ -300,21 +328,23 @@ class _SolverUnpickler(pickle.Unpickler):
         raise pickle.UnpicklingError(f"unexpected pickle class {module}.{name}")
 
 
-def tables_sha256() -> str:
-    """SHA-256 of the converted signer tables (computed once per process)."""
-    global _TABLES_SHA256
-    if _TABLES_SHA256 is None:
-        digest = hashlib.sha256()
-        with _TABLES_PATH.open("rb") as fh:
-            for block in iter(lambda: fh.read(1 << 20), b""):
-                digest.update(block)
-        _TABLES_SHA256 = digest.hexdigest()
-    return _TABLES_SHA256
+def tables_sha256(profile=None) -> str:
+    """SHA-256 of one profile's signer tables."""
+    return profiles.tables_sha256(profile)
 
 
-def _load_solver_cache() -> Solver | None:
+def _cache_path(profile: profiles.SignerProfile) -> Path:
+    safe = "".join(
+        ch if ch.isalnum() or ch in "._-" else "_" for ch in profile.identity
+    )[:96]
+    digest = tables_sha256(profile)[:16]
+    return _SOLVER_CACHE_DIR / f"{safe}_{digest}.pkl"
+
+
+def _load_solver_cache(profile: profiles.SignerProfile) -> Solver | None:
+    path = _cache_path(profile)
     try:
-        with _SOLVER_CACHE_PATH.open("rb") as fh:
+        with path.open("rb") as fh:
             cached = _SolverUnpickler(fh).load()
     except Exception:
         return None
@@ -322,28 +352,29 @@ def _load_solver_cache() -> Solver | None:
         return None
     if cached.get("version") != _SOLVER_CACHE_VERSION:
         return None
-    if cached.get("tables_sha256") != tables_sha256():
+    if cached.get("tables_sha256") != tables_sha256(profile):
         return None
     sol = cached.get("solver")
     return sol if isinstance(sol, Solver) else None
 
 
-def _store_solver_cache(sol: Solver) -> None:
+def _store_solver_cache(sol: Solver, profile: profiles.SignerProfile) -> None:
     try:
         payload = {
             "version": _SOLVER_CACHE_VERSION,
-            "tables_sha256": tables_sha256(),
+            "tables_sha256": tables_sha256(profile),
             "solver": sol,
         }
-        _SOLVER_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        path = _cache_path(profile)
+        path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(
             prefix=".signer_solver_", suffix=".tmp",
-            dir=str(_SOLVER_CACHE_PATH.parent),
+            dir=str(path.parent),
         )
         try:
             with os.fdopen(fd, "wb") as fh:
                 pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
-            os.replace(tmp, _SOLVER_CACHE_PATH)
+            os.replace(tmp, path)
         except Exception:
             try:
                 os.unlink(tmp)
@@ -355,14 +386,18 @@ def _store_solver_cache(sol: Solver) -> None:
         pass
 
 
-def solver() -> Solver:
-    global _SOLVER
-    if _SOLVER is None:
-        _SOLVER = _load_solver_cache()
-        if _SOLVER is None:
-            _SOLVER = Solver()
-            _store_solver_cache(_SOLVER)
-    return _SOLVER
+def solver(profile=None) -> Solver:
+    """Return the cached solver for one profile."""
+    selected = profile or profiles.active_profile()
+    key = f"{selected.identity}|{tables_sha256(selected)}"
+    found = _SOLVERS.get(key)
+    if found is None:
+        found = _load_solver_cache(selected)
+        if found is None:
+            found = Solver(profile=selected)
+            _store_solver_cache(found, selected)
+        _SOLVERS[key] = found
+    return found
 
 
 def _blake3_digest(data: bytes) -> bytes:
@@ -377,43 +412,197 @@ def digest(data: bytes) -> int:
     return int.from_bytes(raw[4:16], "little")
 
 
-def sign(bytecode: bytes) -> bytes:
-    """Return ``bytecode`` with the client's 24-byte signature trailer."""
+def _trailer_fits(
+    bytecode: bytes, profile: profiles.SignerProfile
+) -> tuple[bytes, int] | None:
+    size = profile.trailer_size
+    if (
+        len(bytecode) < profile.minimum_payload + size
+        or len(bytecode) > profile.maximum_payload + size
+        or not bytecode[0]
+    ):
+        return None
+    body, trailer = bytecode[:-size], bytecode[-size:]
+    signature = int.from_bytes(trailer[:16], "little")
+    key = profile.key.to_bytes(4, "little")
+    for index in range(4):
+        if trailer[16 + index] ^ trailer[index] != key[index]:
+            return None
+        if trailer[20 + index] ^ trailer[index] != profile.marker[index]:
+            return None
+    return body, signature
+
+
+def sign(
+    bytecode: bytes,
+    model: Solver | None = None,
+    profile: profiles.SignerProfile | None = None,
+) -> bytes:
+    """Return ``bytecode`` with the selected client's signature trailer."""
     if not bytecode:
         raise ValueError("bytecode is empty")
     if not bytecode[0]:
         raise ValueError("bytecode is a compiler error chunk")
-    if len(bytecode) > MAXIMUM_PAYLOAD:
+
+    chosen = profile or (model.profile if model is not None else None) or (
+        profiles.active_profile()
+    )
+    if len(bytecode) > chosen.maximum_payload:
         raise ValueError("bytecode exceeds maximum payload size")
 
     body = bytearray(bytecode)
-    if len(body) < MINIMUM_PAYLOAD:
-        body.extend(b"\x00" * (MINIMUM_PAYLOAD - len(body)))
+    if len(body) < chosen.minimum_payload:
+        body.extend(b"\x00" * (chosen.minimum_payload - len(body)))
 
     target = digest(bytes(body))
-    signature = solver().solve(target)
+    signature = (model or solver(chosen)).solve(target)
     trailer = bytearray(_bits_to_bytes(signature))
-    key = PROFILE_KEY.to_bytes(4, "little")
+    key = chosen.key.to_bytes(4, "little")
     for index in range(4):
         trailer.append(trailer[index] ^ key[index])
     for index in range(4):
-        trailer.append(trailer[index] ^ PROFILE_MARKER[index])
+        trailer.append(trailer[index] ^ chosen.marker[index])
     body.extend(trailer)
-    return bytes(body)
+    result = bytes(body)
+    if not verify(result, model or solver(chosen), chosen):
+        raise RuntimeError("signed bytecode failed local verification")
+    return result
 
 
-def verify(bytecode: bytes) -> bool:
-    if len(bytecode) < TRAILER_SIZE or not bytecode[0]:
+def verify(
+    bytecode: bytes,
+    model: Solver | None = None,
+    profile: profiles.SignerProfile | None = None,
+) -> bool:
+    """Verify against one profile, or identify the profile from the trailer."""
+    if not bytecode or len(bytecode) < 24:
         return False
-    body, trailer = bytecode[:-TRAILER_SIZE], bytecode[-TRAILER_SIZE:]
-    signature = int.from_bytes(trailer[:16], "little")
-    key = PROFILE_KEY.to_bytes(4, "little")
-    for index in range(4):
-        if trailer[16 + index] ^ trailer[index] != key[index]:
+
+    if model is not None or profile is not None:
+        chosen = profile or (model.profile if model is not None else None)
+        if chosen is None:
             return False
-        if trailer[20 + index] ^ trailer[index] != PROFILE_MARKER[index]:
+        parsed = _trailer_fits(bytecode, chosen)
+        if parsed is None:
             return False
-    return solver().evaluate(signature) == digest(body)
+        body, signature = parsed
+        return (model or solver(chosen)).evaluate(signature) == digest(body)
+
+    candidates: list[profiles.SignerProfile] = []
+    try:
+        candidates.append(profiles.active_profile())
+    except profiles.SignerProfileError:
+        pass
+    for candidate in profiles.profiles():
+        if candidate.identity not in {item.identity for item in candidates}:
+            candidates.append(candidate)
+
+    for candidate in candidates:
+        parsed = _trailer_fits(bytecode, candidate)
+        if parsed is None:
+            continue
+        body, signature = parsed
+        if solver(candidate).evaluate(signature) == digest(body):
+            return True
+    return False
+
+
+class Signer:
+    """Direct mirror of the upstream ``Testing::Signer`` surface."""
+
+    def __init__(
+        self,
+        tables_path: Path | None = None,
+        profile: profiles.SignerProfile | None = None,
+    ) -> None:
+        if profile is None and tables_path is not None:
+            self.profile = profiles.SignerProfile(
+                name=str(tables_path),
+                version=profiles.LEGACY_VERSION,
+                key=profiles.LEGACY_KEY,
+                marker=profiles.LEGACY_MARKER,
+                tables_path=tables_path,
+                source="explicit",
+            )
+        else:
+            self.profile = profile or profiles.active_profile()
+        self.model = solver(self.profile)
+
+    def sign(self, bytecode: bytes) -> bytes:
+        return sign(bytecode, self.model, self.profile)
+
+    def verify(self, bytecode: bytes) -> bool:
+        return verify(bytecode, self.model, self.profile)
+
+    def Solve(self, target: bytes | bytearray | int) -> bytes:
+        value = (
+            int.from_bytes(target, "little")
+            if isinstance(target, (bytes, bytearray))
+            else target
+        )
+        return _bits_to_bytes(self.model.solve(value))
+
+    def Evaluate(self, signature: bytes | bytearray | int) -> bytes:
+        value = (
+            int.from_bytes(signature, "little")
+            if isinstance(signature, (bytes, bytearray))
+            else signature
+        )
+        return self.model.evaluate(value).to_bytes(12, "little")
+
+    solve = Solve
+    evaluate = Evaluate
+
+    def Sign(self, bytecode: bytes) -> bytes:
+        return self.sign(bytecode)
+
+    def Verify(self, bytecode: bytes) -> bool:
+        return self.verify(bytecode)
+
+
+def active_signer_profile() -> profiles.SignerProfile:
+    return profiles.active_profile()
+
+
+def available_profiles() -> tuple[profiles.SignerProfile, ...]:
+    return profiles.profiles()
+
+
+def refresh_signer_profiles(
+    include_remote: bool = True,
+) -> tuple[profiles.SignerProfile, ...]:
+    profiles.clear_active_profile()
+    return profiles.refresh_profiles(include_remote)
+
+
+def set_active_signer_profile(profile) -> profiles.SignerProfile:
+    return profiles.set_active_profile(profile)
+
+
+def set_client_context(process=None, version=None) -> profiles.SignerProfile | None:
+    return profiles.set_client_context(process, version)
+
+
+__all__ = (
+    "MAXIMUM_PAYLOAD",
+    "MINIMUM_PAYLOAD",
+    "PROFILE_KEY",
+    "PROFILE_MARKER",
+    "PROFILE_VERSION",
+    "Signer",
+    "Solver",
+    "TRAILER_SIZE",
+    "active_signer_profile",
+    "available_profiles",
+    "digest",
+    "refresh_signer_profiles",
+    "set_active_signer_profile",
+    "set_client_context",
+    "sign",
+    "solver",
+    "tables_sha256",
+    "verify",
+)
 
 
 # ---------------------------------------------------------------------------

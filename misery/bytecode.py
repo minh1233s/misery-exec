@@ -41,6 +41,7 @@ _DISK_CACHE = os.environ.get("MISERY_NO_CACHE", "").lower() not in (
 _MEM_CACHE: "OrderedDict[str, bytes]" = OrderedDict()
 _MEM_CACHE_LIMIT = 256
 _FINGERPRINT: str | None = None
+_FINGERPRINT_PROFILE: str | None = None
 
 
 def _module_source(module) -> bytes:
@@ -55,15 +56,18 @@ def _module_source(module) -> bytes:
 
 
 def _cache_fingerprint() -> str:
-    global _FINGERPRINT
-    if _FINGERPRINT is None:
+    global _FINGERPRINT, _FINGERPRINT_PROFILE
+    profile = signer.active_signer_profile()
+    profile_key = f"{profile.identity}|{signer.tables_sha256(profile)}"
+    if _FINGERPRINT is None or _FINGERPRINT_PROFILE != profile_key:
         digest = hashlib.sha256()
         digest.update(f"misery-payload-v{_CACHE_FORMAT}".encode())
+        digest.update(profile.identity.encode())
         digest.update(_module_source(sys.modules[__name__]))
         digest.update(_module_source(luau_compiler))
         digest.update(_module_source(protectors))
         digest.update(_module_source(signer))
-        digest.update(signer.tables_sha256().encode())
+        digest.update(signer.tables_sha256(profile).encode())
         # Frozen builds have no source files; tie the cache to the executable.
         try:
             stat = Path(sys.executable).stat()
@@ -71,6 +75,7 @@ def _cache_fingerprint() -> str:
         except OSError:
             pass
         _FINGERPRINT = digest.hexdigest()
+        _FINGERPRINT_PROFILE = profile_key
     return _FINGERPRINT
 
 
@@ -177,8 +182,19 @@ def unpack_rsb1(raw: bytes) -> bytes:
         out[i] ^= (key[i & 3] + (i * 41)) & 0xFF
     if bytes(out[:4]) != _MAGIC:
         raise ValueError("bad RSB1 magic")
+    if xxhash.xxh32(bytes(out), seed=42).intdigest() != int.from_bytes(
+        bytes(key), "little"
+    ):
+        raise ValueError("bad RSB1 checksum")
     size = struct.unpack_from("<I", out, 4)[0]
-    return zstd.ZstdDecompressor().decompress(bytes(out[8:]), max_output_size=size)
+    if size == 0 or size > 64 * 1024 * 1024:
+        raise ValueError("invalid RSB1 payload size")
+    result = zstd.ZstdDecompressor().decompress(
+        bytes(out[8:]), max_output_size=size
+    )
+    if len(result) != size:
+        raise ValueError("RSB1 payload size mismatch")
+    return result
 
 
 def _pad_source(source: str) -> str:

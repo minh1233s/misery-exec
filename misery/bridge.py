@@ -22,6 +22,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from . import bytecode, offsets
+from .decompiler import Decompiler
 from .instance import Instance
 
 _WORKSPACE = (
@@ -32,6 +33,7 @@ _WORKSPACE = (
 class Bridge:
     def __init__(self, injector, host="127.0.0.1", port=3111):
         self.injector = injector
+        self.decompiler = Decompiler(injector)
         self.host = host
         self.port = port
         self.pending = []
@@ -523,6 +525,19 @@ class Bridge:
                 if not inst:
                     return 404, b""
                 return 200, self._read_script(inst)
+
+            if cmd in ("dc", "da"):
+                inst = self._resolve_pointer(one("g"))
+                if not inst:
+                    return 404, b""
+                try:
+                    if cmd == "dc":
+                        text = self.decompiler.decompile_script(inst)
+                    else:
+                        text = self.decompiler.disassemble_script(inst)
+                except Exception as exc:
+                    return 500, f"{type(exc).__name__}: {exc}".encode()
+                return 200, text.encode("utf-8", "replace")
 
             if cmd == "gia":
                 inst = self._resolve_pointer(one("g"))
