@@ -202,6 +202,7 @@ class Memory:
         self.handle = None
         self.base_addr = 0
         self.last_error = 0
+        self.open_method = ""
         self._open()
 
     # -- handle ------------------------------------------------------------
@@ -217,11 +218,22 @@ class Memory:
         st = _ntopenprocess(ctypes.byref(h), access, ctypes.byref(oa), ctypes.byref(cid))
         if st >= 0 and h.value:
             self.handle = h.value
+            self.open_method = "nt"
         else:
             self.last_error = st
             self.handle = kernel32.OpenProcess(access, False, self.pid)
+            self.open_method = "k32"
         if not self.handle:
-            raise OSError(f"could not open process {self.pid} (last error {self.last_error})")
+            # handle stripped by the client's OpenProcess callback: walk the
+            # system handle table and duplicate a handle another process holds
+            from . import bypass
+            dup, method = bypass.acquire_handle(self.pid)
+            if dup:
+                self.handle = dup
+                self.open_method = method
+        if not self.handle:
+            raise OSError(f"could not open process {self.pid} "
+                          f"(status {self.last_error:#x}, handle table exhausted)")
         self.base_addr = self.module_base("RobloxPlayerBeta.exe")
 
     def close(self):

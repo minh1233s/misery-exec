@@ -21,6 +21,17 @@ python cli.py offsets         # dump current offsets as JSON
 
 The bridge listens on `127.0.0.1` and accepts Lua source at `/execute`.
 
+HANDLE-STRIP BYPASS
+
+Protected clients (Byfron/Hyperion) strip the VM access rights off handles opened to `RobloxPlayerBeta.exe`, so a plain `OpenProcess` comes back without read/write. `Memory` now falls back to `misery/bypass.py` automatically:
+
+1. Seed with any handle to the target (`PROCESS_QUERY_LIMITED_INFORMATION` still opens even when VM rights are stripped).
+2. Read that handle's kernel object address out of the system handle table (`NtQuerySystemInformation` / `SystemExtendedHandleInformation`).
+3. Find other processes holding handles to the same object address with VM read rights, and `DuplicateHandle` them into this process — the granted rights ride along with the duplicate.
+4. If no seed handle is possible, a bounded blind-dup pass (max 128 candidates) verifies each duplicate by pid instead.
+
+`Memory.open_method` records how the handle was obtained (`nt`, `k32`, or `dup:<holder pid>`). No driver is loaded; everything is ctypes.
+
 https://discord.gg/S8njMa4kfP
 
 EXTERNAL DECOMPILER
