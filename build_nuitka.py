@@ -16,6 +16,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -200,7 +201,17 @@ def _remove_path(path: Path) -> None:
     if path.is_symlink() or path.is_file():
         path.unlink()
     elif path.is_dir():
-        shutil.rmtree(path)
+        # On Windows, file handles from previous builds may still be open.
+        # Retry a few times with a short delay.
+        for attempt in range(5):
+            try:
+                shutil.rmtree(path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    print(f"[nuitka] warning: could not remove {path} (locked), continuing anyway")
+                    return
+                time.sleep(1.0)
 
 
 def _remove_previous_output(target: Target, args, output_root: Path) -> None:

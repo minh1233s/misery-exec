@@ -42,24 +42,48 @@ class datamodel:
     to_render_view2 = 0x8
     to_render_view3 = 0x28
     workspace = 0x168
+    script_context = 0x440
+    require_bypass = 0xBC4
+    game_id_alt = 0x1A0
 
 
 class instance:
+    vtable = 0x0
     self_ptr = 0x8
+    control_block = 0x10
     class_desc = 0x18
+    class_base = 0x1B8
     class_name = 0x8
+    engine_context = 0x50
     parent = 0x60
     name = 0x68
+    name_str = 0x0
     children_start = 0x70
     children_end = 0x8
+    child_stride = 0x10
+    children_control = 0x78
+    value_base = 0xA0
+    attribute_count = 0x10
+    attribute_extensions = 0x38
+    attribute_slots = 0x8
+    attribute_to_next = 0x58
+    attribute_to_type = 0x8
+    attribute_to_value = 0x18
+    attribute_type_name = 0x8
 
 
 class script:
     class localscript:
         pointer = 0x178
+        guid = 0xB8
+        hash = 0x188
 
     class modulescript:
+        module_state = 0x138
         pointer = 0x120
+        core_script = 0x130
+        detection = 0x138
+        guid = 0xB8
 
     script_pointer = 0x178
     pointer = 0x18
@@ -70,6 +94,19 @@ class script:
 
 class player:
     local_player = 0x118
+    account_age = 0x394
+    camera_mode = 0x3A8
+    display_name = 0x120
+    health_display_distance = 0x3D0
+    locale_id = 0x790
+    max_zoom_distance = 0x3A0
+    min_zoom_distance = 0x3A4
+    model_instance = 0x2D0
+    mouse = 0x1390
+    name_display_distance = 0x3E0
+    team = 0x310
+    team_color = 0x3EC
+    user_id = 0xB8
 
 
 class fflag:
@@ -79,6 +116,14 @@ class fflag:
 class visualengine:
     pointer = 0x8E87778
     fake_data_model = 0xAF0
+    dimensions = 0xB10
+    render_view = 0xC50
+    view_matrix = 0x1B0
+
+
+class scriptcontext:
+    lua_threads = 0x3B0
+    lua_vm_stride = 0x320
 
 
 PRIMARY_OFFSETS_URL = (
@@ -132,21 +177,67 @@ _FIELD_MAP: dict[tuple[str, str], tuple] = {
     ("datamodel", "torenderview2"): (datamodel, "to_render_view2"),
     ("datamodel", "torenderview3"): (datamodel, "to_render_view3"),
     ("datamodel", "workspace"): (datamodel, "workspace"),
+    ("datamodel", "scriptcontext"): (datamodel, "script_context"),
+    ("datamodel", "requirebypass"): (datamodel, "require_bypass"),
+    ("datamodel", "gameid_alt"): (datamodel, "game_id_alt"),
     ("fakedatamodel", "pointer"): (datamodel, "pointer"),
     ("fakedatamodel", "realdatamodel"): (datamodel, "real"),
     ("instance", "this"): (instance, "self_ptr"),
+    ("instance", "ctrl"): (instance, "control_block"),
     ("instance", "classdescriptor"): (instance, "class_desc"),
+    ("instance", "classbase"): (instance, "class_base"),
     ("instance", "classname"): (instance, "class_name"),
+    ("instance", "enginecontext"): (instance, "engine_context"),
     ("instance", "parent"): (instance, "parent"),
     ("instance", "namecontainer"): (instance, "name"),
+    ("instance", "name"): (instance, "name_str"),
     ("instance", "childrenstart"): (instance, "children_start"),
     ("instance", "childrenend"): (instance, "children_end"),
-    ("localscript", "bytecode"): (script.localscript, "pointer"),
-    ("modulescript", "bytecode"): (script.modulescript, "pointer"),
+    ("instance", "childrenstride"): (instance, "child_stride"),
+    ("instance", "childstride"): (instance, "child_stride"),
+    ("instance", "childrencontrol"): (instance, "children_control"),
+    ("instance", "valuebase"): (instance, "value_base"),
+    ("instance", "attributecount"): (instance, "attribute_count"),
+    ("instance", "attributeextensions"): (instance, "attribute_extensions"),
+    ("instance", "attributeslots"): (instance, "attribute_slots"),
+    ("instance", "attributetonext"): (instance, "attribute_to_next"),
+    ("instance", "attributetotype"): (instance, "attribute_to_type"),
+    ("instance", "attributetovalue"): (instance, "attribute_to_value"),
+    ("instance", "attributetypename"): (instance, "attribute_type_name"),
     ("script", "bytecode"): (script, "script_pointer"),
+    ("localscript", "bytecode"): (script.localscript, "pointer"),
+    ("localscript", "guid"): (script.localscript, "guid"),
+    ("localscript", "hash"): (script.localscript, "hash"),
+    ("modulescript", "bytecode"): (script.modulescript, "pointer"),
+    ("modulescript", "modulestate"): (script.modulescript, "module_state"),
+    ("modulescript", "corescript"): (script.modulescript, "core_script"),
+    ("modulescript", "detection"): (script.modulescript, "detection"),
+    ("modulescript", "guid"): (script.modulescript, "guid"),
+    ("bytecode", "pointer"): (script, "pointer"),
+    ("bytecode", "size"): (script, "size"),
+    ("bytecode", "capacity"): (script, "capacity"),
+    ("bytecode", "cachekey"): (script, "cache_key"),
     ("player", "localplayer"): (player, "local_player"),
+    ("player", "accountage"): (player, "account_age"),
+    ("player", "cameramode"): (player, "camera_mode"),
+    ("player", "displayname"): (player, "display_name"),
+    ("player", "healthdisplaydistance"): (player, "health_display_distance"),
+    ("player", "localeid"): (player, "locale_id"),
+    ("player", "maxzoomdistance"): (player, "max_zoom_distance"),
+    ("player", "minzoomdistance"): (player, "min_zoom_distance"),
+    ("player", "modelinstance"): (player, "model_instance"),
+    ("player", "mouse"): (player, "mouse"),
+    ("player", "namedisplaydistance"): (player, "name_display_distance"),
+    ("player", "team"): (player, "team"),
+    ("player", "teamcolor"): (player, "team_color"),
+    ("player", "userid"): (player, "user_id"),
     ("visualengine", "pointer"): (visualengine, "pointer"),
     ("visualengine", "fakedatamodel"): (visualengine, "fake_data_model"),
+    ("visualengine", "dimensions"): (visualengine, "dimensions"),
+    ("visualengine", "renderview"): (visualengine, "render_view"),
+    ("visualengine", "viewmatrix"): (visualengine, "view_matrix"),
+    ("scriptcontext", "luathreads"): (scriptcontext, "lua_threads"),
+    ("scriptcontext", "luavmstride"): (scriptcontext, "lua_vm_stride"),
     ("fflags", "enableloadmodule"): (fflag, "enable_load_module"),
     ("fflags", "fflagenableloadmodule"): (fflag, "enable_load_module"),
 }
@@ -284,15 +375,32 @@ def dump_offsets() -> dict:
             "to_render_view2": datamodel.to_render_view2,
             "to_render_view3": datamodel.to_render_view3,
             "workspace": datamodel.workspace,
+            "script_context": datamodel.script_context,
+            "require_bypass": datamodel.require_bypass,
         },
         "instance": {
+            "vtable": instance.vtable,
             "self_ptr": instance.self_ptr,
+            "control_block": instance.control_block,
             "class_desc": instance.class_desc,
+            "class_base": instance.class_base,
             "class_name": instance.class_name,
+            "engine_context": instance.engine_context,
             "parent": instance.parent,
             "name": instance.name,
+            "name_str": instance.name_str,
             "children_start": instance.children_start,
             "children_end": instance.children_end,
+            "child_stride": instance.child_stride,
+            "children_control": instance.children_control,
+            "value_base": instance.value_base,
+            "attribute_count": instance.attribute_count,
+            "attribute_extensions": instance.attribute_extensions,
+            "attribute_slots": instance.attribute_slots,
+            "attribute_to_next": instance.attribute_to_next,
+            "attribute_to_type": instance.attribute_to_type,
+            "attribute_to_value": instance.attribute_to_value,
+            "attribute_type_name": instance.attribute_type_name,
         },
         "script": {
             "script_pointer": script.script_pointer,
@@ -300,14 +408,46 @@ def dump_offsets() -> dict:
             "size": script.size,
             "capacity": script.capacity,
             "cache_key": script.cache_key,
-            "localscript": {"pointer": script.localscript.pointer},
-            "modulescript": {"pointer": script.modulescript.pointer},
+            "localscript": {
+                "pointer": script.localscript.pointer,
+                "guid": script.localscript.guid,
+                "hash": script.localscript.hash,
+            },
+            "modulescript": {
+                "pointer": script.modulescript.pointer,
+                "module_state": script.modulescript.module_state,
+                "core_script": script.modulescript.core_script,
+                "detection": script.modulescript.detection,
+                "guid": script.modulescript.guid,
+            },
         },
-        "player": {"local_player": player.local_player},
+        "player": {
+            "local_player": player.local_player,
+            "account_age": player.account_age,
+            "camera_mode": player.camera_mode,
+            "display_name": player.display_name,
+            "health_display_distance": player.health_display_distance,
+            "locale_id": player.locale_id,
+            "max_zoom_distance": player.max_zoom_distance,
+            "min_zoom_distance": player.min_zoom_distance,
+            "model_instance": player.model_instance,
+            "mouse": player.mouse,
+            "name_display_distance": player.name_display_distance,
+            "team": player.team,
+            "team_color": player.team_color,
+            "user_id": player.user_id,
+        },
         "fflag": {"enable_load_module": fflag.enable_load_module},
         "visualengine": {
             "pointer": visualengine.pointer,
             "fake_data_model": visualengine.fake_data_model,
+            "dimensions": visualengine.dimensions,
+            "render_view": visualengine.render_view,
+            "view_matrix": visualengine.view_matrix,
+        },
+        "scriptcontext": {
+            "lua_threads": scriptcontext.lua_threads,
+            "lua_vm_stride": scriptcontext.lua_vm_stride,
         },
         "client_version": CLIENT_VERSION,
         "last_source": LAST_SOURCE,

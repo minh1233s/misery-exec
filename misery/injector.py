@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -13,6 +14,25 @@ from .instance import Instance
 from .memory import Memory
 from . import window as win
 from .resources import read_text
+
+
+def _dump_offsets_on_attach(injector: "Injector") -> None:
+    """Dump current offsets to a JSON file upon successful attachment."""
+    try:
+        offsets.ensure_loaded()
+        out_dir = Path(os.environ.get("LOCALAPPDATA", "")) / "misery" / "dumps"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        timestamp = time.strftime("%Y%m%d-%H%M%S")
+        client_ver = offsets.CLIENT_VERSION or "unknown"
+        safe_ver = re.sub(r"[^a-zA-Z0-9._-]", "_", client_ver)
+        out_file = out_dir / f"offsets_{safe_ver}_{timestamp}.json"
+        out_file.write_text(offsets.dump_json(), encoding="utf-8")
+        # Also dump minh format
+        minh_file = out_dir / f"Update_{safe_ver}_{timestamp}.h"
+        minh_file.write_text(offsets.dump_minh_format(), encoding="utf-8")
+        print(f"[misery] dumped offsets to {out_file} and {minh_file}")
+    except Exception as exc:
+        print(f"[misery] failed to dump offsets: {exc}")
 
 
 def _read_resource(name: str) -> str:
@@ -268,6 +288,7 @@ class Injector:
                 self.injected = True
                 if verbose:
                     print(f"[misery] bridge alive: CoreGui/{self.folder}")
+                _dump_offsets_on_attach(self)
                 return True
 
         latest_revert()
