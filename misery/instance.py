@@ -72,7 +72,7 @@ class Instance:
         container = self.mem.read_u64(self.address + offsets.instance.name)
         if not container:
             return ""
-        s = self.read_std_string(self.mem, container + offsets.instance.name_str)
+        s = self.read_std_string(self.mem, container)
         if s:
             return _clean(s)
         return _clean(self.mem.read_cstring(container))
@@ -104,9 +104,8 @@ class Instance:
         if not begin or not end or end <= begin:
             return []
 
-        configured = offsets.instance.child_stride
         strides: list[int] = []
-        for stride in (_VALIDATED_CHILD_STRIDE, configured, 8, 0x10):
+        for stride in (_VALIDATED_CHILD_STRIDE, 8, 0x10):
             if stride and 0 < stride <= 0x100 and stride not in strides:
                 strides.append(stride)
 
@@ -164,7 +163,8 @@ class Instance:
         return Instance(self.mem, self.mem.read_u64(self.address + offsets.instance.parent))
 
     def value(self) -> "Instance":
-        return Instance(self.mem, self.mem.read_u64(self.address + offsets.instance.value_base))
+        # value_base removed; return empty instance for non-script values
+        return Instance(self.mem, 0)
 
     # -- script ------------------------------------------------------------
     def script_pointer_offset(self) -> int:

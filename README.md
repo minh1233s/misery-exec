@@ -16,6 +16,7 @@ the window:
 python cli.py                 # auto-detects the newest Roblox process
 python cli.py 12345           # attach to a specific PID
 python cli.py --port 3222     # use a different local bridge port
+python cli.py offsets         # dump current offsets as JSON
 ```
 
 The bridge listens on `127.0.0.1` and accepts Lua source at `/execute`.

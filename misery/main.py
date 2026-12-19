@@ -142,7 +142,20 @@ def tail_log(stop: threading.Event, path):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="pure-Python external executor for Roblox")
+    import sys
+    argv = list(argv) if argv is not None else sys.argv[1:]
+
+    # Handle --offsets before argparse so it doesn't choke on the positional pid
+    if "--offsets" in argv or "-o" in argv or "offsets" in argv:
+        from . import offsets
+        offsets.ensure_loaded()
+        print(offsets.dump_json())
+        return 0
+
+    # Filter out our custom flags so argparse doesn't see them
+    filtered_argv = [a for a in argv if a not in ("--offsets", "-o", "offsets")]
+
+    ap = argparse.ArgumentParser(description="pure-Python external executor for Roblox", add_help=False)
     ap.add_argument("pid", nargs="?", type=int, help="RobloxPlayerBeta.exe PID (auto-detected if omitted)")
     ap.add_argument("--port", type=int, default=3111, help="local bridge port (default 3111)")
     ap.add_argument("--folder", default=None, help="CoreGui folder name")
@@ -150,12 +163,9 @@ def main(argv=None):
     ap.add_argument("--no-test", action="store_true", help="do not queue the print('hi') smoke test")
     ap.add_argument("--no-tail", action="store_true", help="do not echo the Roblox log")
     ap.add_argument("--gui", action="store_true", help="launch the desktop editor UI")
-    ap.add_argument(
-        "--self-test",
-        action="store_true",
-        help="verify compiled modules and bundled resources, then exit",
-    )
-    args = ap.parse_args(argv)
+    ap.add_argument("--self-test", action="store_true", help="verify compiled modules and bundled resources, then exit")
+    ap.add_argument("-h", "--help", action="help", help="show this help message and exit")
+    args = ap.parse_args(filtered_argv)
 
     if args.self_test:
         return self_test()
