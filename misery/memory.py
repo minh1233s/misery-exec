@@ -196,6 +196,60 @@ def find_process_ids(image_name: str):
     return out
 
 
+def process_image_path(pid: int) -> str:
+    """Full executable path of pid via the PEB, toolhelp snapshot as fallback."""
+    def to_dos(path: str) -> str:
+        # PEB gives NT-device paths; rewrite \Device\HarddiskVolumeN to X:\
+        if path.startswith("\\Device\\"):
+            try:
+                n = ctypes.WinDLL("kernel32", use_last_error=True)
+                size = 512
+                buf = ctypes.create_unicode_buffer(size)
+                for i in range(ord("A"), ord("Z") + 1):
+                    letter = f"{chr(i)}:"
+                    if n.QueryDosDeviceW(letter, buf, size):
+                        if path.startswith(buf.value):
+                            return letter + path[len(buf.value):]
+            except Exception:
+                pass
+        return path
+
+    try:
+        ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+        kernel32_local = ctypes.WinDLL("kernel32", use_last_error=True)
+        h = kernel32_local.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED
+        if h:
+            try:
+                # UNICODE_STRING: { USHORT Length; USHORT MaxLength; pad; PWSTR Buffer }
+                buf = ctypes.create_string_buffer(1024)
+                ret_len = ctypes.c_size_t(0)
+                st = ntdll.NtQueryInformationProcess(
+                    ctypes.c_void_p(h), 27, buf, 1024, ctypes.byref(ret_len))
+                if st >= 0:
+                    length, _max = struct.unpack_from("<HH", buf.raw, 0)
+                    ptr = struct.unpack_from("<Q", buf.raw, 8)[0]
+                    if ptr and length:
+                        return to_dos(ctypes.wstring_at(ptr, length // 2))
+            finally:
+                kernel32_local.CloseHandle(h)
+    except Exception:
+        pass
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        return ""
+    result = ""
+    entry = PROCESSENTRY32W()
+    entry.dwSize = ctypes.sizeof(entry)
+    ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+    while ok:
+        if int(entry.th32ProcessID) == pid:
+            result = entry.szExeFile
+            break
+        ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+    kernel32.CloseHandle(snap)
+    return result
+
+
 class Memory:
     def __init__(self, pid: int):
         self.pid = int(pid)

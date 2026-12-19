@@ -3,9 +3,9 @@
 Fallback values below are the last known-good snapshot.  The injection path
 calls :func:`ensure_loaded`, which fetches, in order:
 
+    https://getvexor.fyi/offsets.hpp
     https://nexus-auth.nexusunderground.workers.dev/offsets/latest/offsets.hpp
     https://heliynn.github.io/offsets.hpp
-    https://getvexor.fyi/offsets.hpp
     https://nexus-auth.nexusunderground.workers.dev/offsets/latest/fflags.hpp
 
 The first header that supplies a field wins.  Later headers fill gaps only, so
@@ -21,8 +21,10 @@ Environment overrides:
 
 from __future__ import annotations
 
+import ctypes
 import os
 import re
+import struct
 import threading
 import urllib.request
 
@@ -127,11 +129,11 @@ class scriptcontext:
 
 
 PRIMARY_OFFSETS_URL = (
-    "https://nexus-auth.nexusunderground.workers.dev/offsets/latest/offsets.hpp"
+    "https://getvexor.fyi/offsets.hpp"
 )
 SECONDARY_OFFSETS_URLS = (
+    "https://nexus-auth.nexusunderground.workers.dev/offsets/latest/offsets.hpp",
     "https://heliynn.github.io/offsets.hpp",
-    "https://getvexor.fyi/offsets.hpp",
 )
 FFLAGS_URL = (
     "https://nexus-auth.nexusunderground.workers.dev/offsets/latest/fflags.hpp"
@@ -144,6 +146,46 @@ OFFLINE = os.environ.get("MISERY_OFFSETS_OFFLINE", "").lower() in (
     "true",
     "yes",
 )
+
+
+def exe_file_version(path: str) -> str:
+    """FileVersion string of an executable, '' if unreadable (no GUI, ctypes only)."""
+    import ctypes.wintypes as wt
+
+    version = ctypes.WinDLL("version", use_last_error=True)
+    size = version.GetFileVersionInfoSizeW(path, None)
+    if not size:
+        return ""
+    data = ctypes.create_string_buffer(size)
+    if not version.GetFileVersionInfoW(path, 0, size, data):
+        return ""
+    value = ctypes.c_void_p()
+    vlen = wt.UINT()
+    # \VarFileInfo\Translation -> (langid, codepage); the matching
+    # StringFileInfo subblock is named with both, lowercase hex.
+    if not version.VerQueryValueW(
+            data, "\\VarFileInfo\\Translation", ctypes.byref(value),
+            ctypes.byref(vlen)) or vlen.value < 4:
+        return ""
+    langid, codepage = struct.unpack_from(
+        "<HH", data.raw, value.value - ctypes.addressof(data))
+    sub = f"\\StringFileInfo\\{langid:04x}{codepage:04x}\\FileVersion"
+    if not version.VerQueryValueW(
+            data, sub, ctypes.byref(value), ctypes.byref(vlen)):
+        return ""
+    off = value.value - ctypes.addressof(data)
+    return ctypes.wstring_at(ctypes.addressof(data) + off, vlen.value - 1)
+
+
+def version_mismatch(exe_version: str, feed_version: str) -> bool:
+    """True when the numeric parts differ (0.751.0.7511602 vs 0.742.0.7421053)."""
+
+    def nums(text: str) -> tuple:
+        parts = re.findall(r"\d+", text or "")
+        return tuple(int(p) for p in parts[:4]) if len(parts) >= 4 else ()
+
+    a, b = nums(exe_version), nums(feed_version)
+    return bool(a and b and a != b)
 
 _COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
 _TOKEN = re.compile(

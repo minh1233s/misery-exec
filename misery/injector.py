@@ -81,6 +81,7 @@ class Injector:
         self.enus_address = 0
         self.hwnd = 0
         self.injected = False
+        self._version_warned = False
 
     # -- datamodel ---------------------------------------------------------
     def _datamodel_candidates(self) -> list[int]:
@@ -92,6 +93,8 @@ class Injector:
                 candidates.append(addr)
 
         fake = self.mem.read_u64(base + offsets.datamodel.pointer)
+        # some builds keep the DataModel at the fake pointer itself
+        add(fake)
         add(self.mem.read_u64(fake + offsets.datamodel.real) if fake else 0)
 
         direct = getattr(offsets.datamodel, "direct_pointer", 0)
@@ -100,13 +103,24 @@ class Injector:
 
         visual = self.mem.read_u64(base + offsets.visualengine.pointer)
         if visual:
-            fake = self.mem.read_u64(
+            fake2 = self.mem.read_u64(
                 visual + offsets.visualengine.fake_data_model)
-            add(self.mem.read_u64(fake + offsets.datamodel.real) if fake else 0)
+            if fake2:
+                add(fake2)
+                add(self.mem.read_u64(fake2 + offsets.datamodel.real))
 
         add(_game_datamodel_from_log())
         add(self.game_address)
         return candidates
+
+    def _probe_reason(self, addr: int) -> str:
+        inst = Instance(self.mem, addr)
+        cls = inst.class_name()
+        game_id = self.mem.read_u64(addr + offsets.datamodel.game_id)
+        place_id = self.mem.read_u64(addr + offsets.datamodel.place_id)
+        kids = [c.name() for c in inst.get_children()[:12]]
+        return (f"class={cls!r} game_id={game_id:#x} place_id={place_id:#x} "
+                f"kids={kids}")
 
     def _is_game_datamodel(self, addr: int) -> bool:
         if not addr or addr <= 0x10000:
@@ -115,6 +129,14 @@ class Injector:
         game_id = self.mem.read_u64(addr + offsets.datamodel.game_id)
         place_id = self.mem.read_u64(addr + offsets.datamodel.place_id)
         if inst.class_name() == "DataModel" and game_id and place_id:
+            return True
+
+        # menu state: place not joined yet, but the DataModel is live and has
+        # the services injection needs (CoreGui is where the payload lands)
+        kids = {c.name() for c in inst.get_children()[:32]}
+        if inst.class_name() == "DataModel" and (
+                "CoreGui" in kids or "Workspace" in kids
+                or "Players" in kids or "Lighting" in kids):
             return True
 
         players = inst.find_first_child("Players")
@@ -191,20 +213,43 @@ class Injector:
             time.sleep(0.05)
         return Instance(self.mem, 0)
 
+    def _warn_version_mismatch(self) -> None:
+        """One loud warning when the feed's offsets do not match the live exe."""
+        if getattr(self, "_version_warned", False):
+            return
+        self._version_warned = True
+        try:
+            exe = self.mem.process_image_path(self.pid)
+        except Exception:
+            return
+        exe_version = offsets.exe_file_version(exe) if exe else ""
+        feed_version = offsets.CLIENT_VERSION
+        if exe_version and offsets.version_mismatch(exe_version, feed_version):
+            print(
+                "[misery] OFFSETS MISMATCH: "
+                f"running client is {exe_version} "
+                f"but offsets were fetched for {feed_version}. "
+                "Every offset from the feed is wrong for this client; "
+                "injection will fail until a matching offsets header exists. "
+                "Sources are checked at startup — see MISERY_OFFSETS_URL."
+            )
+
     def inject_once(self, payload: Optional[bytes] = None, verbose=True) -> bool:
         game = self.current_game()
         if not game:
             if verbose:
-                probes = ",".join(
-                    hex(addr) for addr in self._datamodel_candidates()[:4]
-                ) or "none"
+                cands = self._datamodel_candidates()[:4]
+                for addr in cands:
+                    print(f"[misery] probe {addr:#x} -> {self._probe_reason(addr)}")
                 print(
                     "[misery] no live game datamodel yet "
                     f"(client={offsets.CLIENT_VERSION or '?'}, "
                     f"source={offsets.LAST_SOURCE or 'fallback'}, "
-                    f"probes={probes})"
+                    f"probes={','.join(hex(a) for a in cands) or 'none'})"
                 )
             return False
+
+        self._warn_version_mismatch()
 
         self.enable_load_module()
 
