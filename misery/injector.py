@@ -270,18 +270,20 @@ class Injector:
         revert = mod.set_bytecode(payload)
         if revert is None:
             if verbose:
-                print("[misery] bytecode write failed")
+                print(f"[misery] bytecode write failed: "
+                      f"{getattr(mod, 'last_write_error', 'unknown')}")
             return False
-        mod.set_module_state(0)
 
-        # verify the size landed before triggering
-        ptr = self.mem.read_u64(mod.address + offsets.script.modulescript.pointer)
-        written = self.mem.read_u64(ptr + offsets.script.size) if ptr else 0
+        # verify through the struct set_bytecode used, BEFORE the module is
+        # marked unloaded — unloading frees the script struct in the client.
+        written = self.mem.read_u64(revert.ptr + offsets.script.size)
         if written != len(payload):
             if verbose:
                 print(f"[misery] bytecode write did not land ({written} != {len(payload)})")
             revert()
             return False
+
+        mod.set_module_state(0)
 
         hwnd = win.find_main_window(self.pid)
         if not hwnd:
@@ -309,11 +311,6 @@ class Injector:
                     break
                 latest_revert = new_revert
                 mod.set_module_state(0)
-                ptr = self.mem.read_u64(
-                    mod.address + offsets.script.modulescript.pointer)
-                written = self.mem.read_u64(ptr + offsets.script.size) if ptr else 0
-                if written != len(payload):
-                    break
             time.sleep(0.05)
             win.refresh_window(hwnd)
             time.sleep(0.4)
@@ -373,15 +370,13 @@ class Injector:
                 return False
             payload = bytecode.prepare(_read_resource("en_us.lua"))
             revert = mod.set_bytecode(payload)
-            mod.set_module_state(0)
             if revert is None:
                 return False
-            ptr = self.mem.read_u64(
-                mod.address + offsets.script.modulescript.pointer)
-            written = self.mem.read_u64(ptr + offsets.script.size) if ptr else 0
+            written = self.mem.read_u64(revert.ptr + offsets.script.size)
             if written != len(payload):
                 revert()
                 return False
+            mod.set_module_state(0)
             hwnd = win.find_main_window(self.pid)
             if hwnd:
                 win.refresh_window(hwnd)

@@ -27,11 +27,12 @@ def _valid_child_pointer(mem: Memory, addr: int) -> bool:
 
 
 class Instance:
-    __slots__ = ("mem", "address")
+    __slots__ = ("mem", "address", "last_write_error")
 
     def __init__(self, mem: Memory, address: int):
         self.mem = mem
         self.address = int(address or 0)
+        self.last_write_error = ""
 
     def __bool__(self):
         return self.address != 0
@@ -128,6 +129,7 @@ class Instance:
                 if i < sample and _valid_child_pointer(self.mem, child):
                     valid += 1
             ratio = valid / sample if sample else 0.0
+            configured = getattr(offsets.instance, "child_stride", 0)
             result = (ratio, stride == configured, stride, children)
             if best is None or result[:2] > best[:2]:
                 best = result
@@ -184,11 +186,18 @@ class Instance:
             self.address + offsets.script.modulescript.core_script, bits)
 
     def set_bytecode(self, bytecode: bytes):
-        """Swap the script data buffer. Returns a revert callable or None."""
+        """Swap the script data buffer. Returns a revert callable or None.
+
+        On failure the reason is stored on ``self.last_write_error``.
+        """
+        self.last_write_error = ""
         if not self.address:
+            self.last_write_error = "module address 0"
             return None
         ptr = self.mem.read_u64(self.address + self.script_pointer_offset())
         if not ptr:
+            self.last_write_error = (
+                f"script pointer read 0 at +{self.script_pointer_offset():#x}")
             return None
         old_buf = self.mem.read_u64(ptr + offsets.script.pointer)
         old_size = self.mem.read_u64(ptr + offsets.script.size)
@@ -197,13 +206,16 @@ class Instance:
 
         new_buf = self.mem.allocate(len(bytecode))
         if not new_buf:
+            self.last_write_error = "remote allocation failed"
             return None
         if not self.mem.write(new_buf, bytecode):
             self.mem.free(new_buf)
+            self.last_write_error = "payload write failed"
             return None
         verify = self.mem.read(new_buf, len(bytecode))
         if verify != bytecode:
             self.mem.free(new_buf)
+            self.last_write_error = "payload read-back mismatch"
             return None
 
         self.mem.write_u64(ptr + offsets.script.pointer, new_buf)
@@ -213,6 +225,22 @@ class Instance:
         new_key = old_key ^ (0x9E3779B97F4A7C15 & 0xFFFFFFFFFFFFFFFF)
         self.mem.write_u64(ptr + offsets.script.cache_key, new_key)
 
+        # verify before the client can unload/free the struct: read the size
+        # back through the same struct we just wrote.  A failed write or a
+        # stale pointer shows up here as a mismatch, not at trigger time.
+        readback = self.mem.read_u64(ptr + offsets.script.size)
+        if readback != len(bytecode):
+            self.last_write_error = (
+                f"size read-back {readback:#x} != {len(bytecode):#x} "
+                f"(struct ptr {ptr:#x}, old size {old_size:#x}, "
+                f"size offset +{offsets.script.size:#x})")
+            self.mem.write_u64(ptr + offsets.script.pointer, old_buf)
+            self.mem.write_u64(ptr + offsets.script.size, old_size)
+            self.mem.write_u64(ptr + offsets.script.capacity, old_capacity)
+            self.mem.write_u64(ptr + offsets.script.cache_key, old_key)
+            self.mem.free(new_buf)
+            return None
+
         def revert():
             self.mem.write_u64(ptr + offsets.script.pointer, old_buf)
             self.mem.write_u64(ptr + offsets.script.size, old_size)
@@ -220,4 +248,5 @@ class Instance:
             self.mem.write_u64(ptr + offsets.script.cache_key, old_key)
             self.mem.free(new_buf)
 
+        revert.ptr = ptr
         return revert
