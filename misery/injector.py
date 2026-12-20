@@ -305,9 +305,14 @@ class Injector:
             if attempt:
                 # Drop the previous buffer first so retries cannot leak it,
                 # then install a fresh copy of the payload.
-                latest_revert()
+                if latest_revert is not None:
+                    latest_revert()
+                    latest_revert = None
                 new_revert = mod.set_bytecode(payload)
                 if new_revert is None:
+                    if verbose:
+                        print(f"[misery] bytecode rewrite failed: "
+                              f"{getattr(mod, 'last_write_error', 'unknown')}")
                     break
                 latest_revert = new_revert
                 mod.set_module_state(0)
@@ -333,7 +338,8 @@ class Injector:
                 _dump_offsets_on_attach(self)
                 return True
 
-        latest_revert()
+        if latest_revert is not None:
+            latest_revert()
 
         # failed: put the pristine locale back so the menu keeps working
         if verbose:

@@ -194,6 +194,9 @@ class Instance:
         if not self.address:
             self.last_write_error = "module address 0"
             return None
+        if not bytecode:
+            self.last_write_error = "payload is empty"
+            return None
         ptr = self.mem.read_u64(self.address + self.script_pointer_offset())
         if not ptr:
             self.last_write_error = (
@@ -218,35 +221,72 @@ class Instance:
             self.last_write_error = "payload read-back mismatch"
             return None
 
-        self.mem.write_u64(ptr + offsets.script.pointer, new_buf)
-        self.mem.write_u64(ptr + offsets.script.size, len(bytecode))
-        self.mem.write_u64(ptr + offsets.script.capacity, len(bytecode))
+        # write a struct field, falling back to a page-protect round trip when
+        # the plain write is refused (guarded/read-only page)
+        write_status = []
+
+        def put_field(offset: int, value: int, label: str) -> bool:
+            if self.mem.write_u64(ptr + offset, value):
+                write_status.append(f"{label}=ok")
+                return True
+            ok2 = self.mem.write_protected(
+                ptr + offset, struct.pack("<Q", value & 0xFFFFFFFFFFFFFFFF))
+            write_status.append(f"{label}={'prot' if ok2 else 'FAIL'}")
+            return ok2
+
+        def restore_original() -> None:
+            # best-effort restore; original values are the only safe fallback
+            self.mem.write_u64(ptr + offsets.script.pointer, old_buf)
+            self.mem.write_u64(ptr + offsets.script.size, old_size)
+            self.mem.write_u64(ptr + offsets.script.capacity, old_capacity)
+            self.mem.write_u64(ptr + offsets.script.cache_key, old_key)
+
+        buf_ok = put_field(offsets.script.pointer, new_buf, "buf")
+        size_ok = put_field(offsets.script.size, len(bytecode), "size")
+        cap_ok = put_field(offsets.script.capacity, len(bytecode), "cap")
         # force the client to recompile from the new buffer
         new_key = old_key ^ (0x9E3779B97F4A7C15 & 0xFFFFFFFFFFFFFFFF)
-        self.mem.write_u64(ptr + offsets.script.cache_key, new_key)
+        key_ok = put_field(offsets.script.cache_key, new_key, "key")
+
+        # every field must land; a partial write can leave a live script in an
+        # inconsistent state (e.g. new size with old pointer)
+        if not (buf_ok and size_ok and cap_ok and key_ok):
+            self.last_write_error = (
+                f"bytecode field write failed (struct ptr {ptr:#x}, "
+                f"writes [{' '.join(write_status)}], "
+                f"last_error {self.mem.last_error:#x})")
+            restore_original()
+            self.mem.free(new_buf)
+            return None
 
         # verify before the client can unload/free the struct: read the size
         # back through the same struct we just wrote.  A failed write or a
         # stale pointer shows up here as a mismatch, not at trigger time.
         readback = self.mem.read_u64(ptr + offsets.script.size)
-        if readback != len(bytecode):
+        readback_buf = self.mem.read_u64(ptr + offsets.script.pointer)
+        if readback != len(bytecode) or readback_buf != new_buf:
+            probe = self.mem.read(ptr, 0x40)
+            probe_hex = probe.hex() if probe else "unreadable"
             self.last_write_error = (
-                f"size read-back {readback:#x} != {len(bytecode):#x} "
-                f"(struct ptr {ptr:#x}, old size {old_size:#x}, "
-                f"size offset +{offsets.script.size:#x})")
-            self.mem.write_u64(ptr + offsets.script.pointer, old_buf)
-            self.mem.write_u64(ptr + offsets.script.size, old_size)
-            self.mem.write_u64(ptr + offsets.script.capacity, old_capacity)
-            self.mem.write_u64(ptr + offsets.script.cache_key, old_key)
+                f"write verification failed ({readback:#x} != {len(bytecode):#x}, "
+                f"buf {readback_buf:#x} != {new_buf:#x}, "
+                f"struct ptr {ptr:#x}, old size {old_size:#x}, "
+                f"size offset +{offsets.script.size:#x}, "
+                f"writes [{' '.join(write_status)}], "
+                f"last_error {self.mem.last_error:#x}, "
+                f"struct {probe_hex[:128]})")
+            restore_original()
             self.mem.free(new_buf)
             return None
 
+        state = {"done": False}
+
         def revert():
-            self.mem.write_u64(ptr + offsets.script.pointer, old_buf)
-            self.mem.write_u64(ptr + offsets.script.size, old_size)
-            self.mem.write_u64(ptr + offsets.script.capacity, old_capacity)
-            self.mem.write_u64(ptr + offsets.script.cache_key, old_key)
+            if state["done"]:
+                return
+            restore_original()
             self.mem.free(new_buf)
+            state["done"] = True
 
         revert.ptr = ptr
         return revert

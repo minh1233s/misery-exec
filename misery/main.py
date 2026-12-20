@@ -222,6 +222,9 @@ def main(argv=None):
         while True:
             time.sleep(1.0)
             if not injector.injected:
+                # previous attempt may have failed during a game transition;
+                # keep trying so a missed reinject does not strand the session
+                injector.wait_and_inject(timeout=30.0)
                 continue
             game = injector.current_game(timeout=1.0)
             if not game:
