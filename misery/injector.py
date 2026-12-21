@@ -82,6 +82,22 @@ class Injector:
         self.hwnd = 0
         self.injected = False
         self._version_warned = False
+        self._exe_path = ""
+        try:
+            self._sync_live_version()
+        except Exception:
+            pass
+
+    def _sync_live_version(self) -> str:
+        """Read the running exe's version folder and point the feeds at it."""
+        try:
+            exe = self.mem.process_image_path(self.pid) or ""
+        except Exception:
+            exe = ""
+        if exe:
+            self._exe_path = exe
+            offsets.set_live_version_id(offsets.client_version_id(exe))
+        return exe
 
     # -- datamodel ---------------------------------------------------------
     def _datamodel_candidates(self) -> list[int]:
@@ -219,15 +235,17 @@ class Injector:
             return
         self._version_warned = True
         try:
-            exe = self.mem.process_image_path(self.pid)
+            exe = self._exe_path or self.mem.process_image_path(self.pid)
         except Exception:
             return
         exe_version = offsets.exe_file_version(exe) if exe else ""
         feed_version = offsets.CLIENT_VERSION
-        if exe_version and offsets.version_mismatch(exe_version, feed_version):
+        if exe_version and offsets.version_mismatch(exe_version, feed_version, exe):
+            live_id = offsets.client_version_id(exe)
             print(
                 "[misery] OFFSETS MISMATCH: "
-                f"running client is {exe_version} "
+                f"running client is {live_id or exe_version} "
+                f"({exe_version}) "
                 f"but offsets were fetched for {feed_version}. "
                 "Every offset from the feed is wrong for this client; "
                 "injection will fail until a matching offsets header exists. "
@@ -235,6 +253,7 @@ class Injector:
             )
 
     def inject_once(self, payload: Optional[bytes] = None, verbose=True) -> bool:
+        self._sync_live_version()
         game = self.current_game()
         if not game:
             if verbose:
@@ -276,7 +295,8 @@ class Injector:
 
         # verify through the struct set_bytecode used, BEFORE the module is
         # marked unloaded — unloading frees the script struct in the client.
-        written = self.mem.read_u64(revert.ptr + offsets.script.size)
+        written = self.mem.read_u64(
+            revert.ptr + getattr(revert, "size_offset", offsets.script.size))
         if written != len(payload):
             if verbose:
                 print(f"[misery] bytecode write did not land ({written} != {len(payload)})")
@@ -378,7 +398,8 @@ class Injector:
             revert = mod.set_bytecode(payload)
             if revert is None:
                 return False
-            written = self.mem.read_u64(revert.ptr + offsets.script.size)
+            written = self.mem.read_u64(
+                revert.ptr + getattr(revert, "size_offset", offsets.script.size))
             if written != len(payload):
                 revert()
                 return False

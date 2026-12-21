@@ -8,9 +8,12 @@ calls :func:`ensure_loaded`, which fetches, in order:
     https://heliynn.github.io/offsets.hpp
     https://nexus-auth.nexusunderground.workers.dev/offsets/latest/fflags.hpp
 
-The first header that supplies a field wins.  Later headers fill gaps only, so
-a stale mirror cannot overwrite a fresh value.  A failed fetch is non-fatal:
-the embedded snapshot keeps the executor usable offline.
+Headers that name the live client version are preferred over stale mirrors.
+When several headers match, every mapped field is decided by majority vote
+(source order breaks ties), so a single outlier header cannot poison a value.
+Every header's bytecode layout is kept in :data:`SCRIPT_LAYOUTS` so the
+injector can validate candidates against the live module before writing.
+A failed fetch is non-fatal: the embedded snapshot keeps the executor usable.
 
 Environment overrides:
     MISERY_OFFSETS_URL      comma-separated replacement header list
@@ -30,7 +33,7 @@ import urllib.request
 
 
 class datamodel:
-    pointer = 0x940D250
+    pointer = 0x940D350
     real = 0x1F8
     creator_id = 0x198
     game_id = 0x1A0
@@ -116,7 +119,7 @@ class fflag:
 
 
 class visualengine:
-    pointer = 0x8E87778
+    pointer = 0x8E87878
     fake_data_model = 0xAF0
     dimensions = 0xB10
     render_view = 0xC50
@@ -177,8 +180,20 @@ def exe_file_version(path: str) -> str:
     return ctypes.wstring_at(ctypes.addressof(data) + off, vlen.value - 1)
 
 
-def version_mismatch(exe_version: str, feed_version: str) -> bool:
-    """True when the numeric parts differ (0.751.0.7511602 vs 0.742.0.7421053)."""
+def version_mismatch(exe_version: str, feed_version: str,
+                     exe_path: str = "") -> bool:
+    """True when the running client differs from the offsets header's version.
+
+    Headers publish either a numeric FileVersion ("0.742.0.7421053") or the
+    install folder identifier ("version-c1f9d027352b4852").  Numeric versions
+    compare against the exe's FileVersion; folder identifiers compare against
+    the image path.
+    """
+
+    feed = (feed_version or "").strip().lower()
+    if feed.startswith("version-"):
+        live_id = client_version_id(exe_path)
+        return bool(live_id and live_id != feed)
 
     def nums(text: str) -> tuple:
         parts = re.findall(r"\d+", text or "")
@@ -196,14 +211,21 @@ _TOKEN = re.compile(
     r"(?P<value>0x[0-9a-fA-F]+|\d+)\s*;"
 )
 _CLIENT_VERSION = re.compile(r'ClientVersion\s*=\s*"([^"]+)"')
+_VERSION_ID = re.compile(r"version-[0-9a-fA-F]+")
 _UINT64 = (1 << 64) - 1
 
 _LOCK = threading.Lock()
 _ATTEMPTED = False
 _LOADED = False
 _APPLIED: set[str] = set()
+_SOURCE_HEADERS: list[tuple[str, str, dict[str, dict[str, int]]]] = []
+_LIVE_VERSION_ID = ""
 CLIENT_VERSION = ""
 LAST_SOURCE = ""
+# Bytecode struct layouts seen across the fetched headers, best-supported
+# first.  Each entry: module_bytecode, pointer, size, capacity, cache_key,
+# source, version, votes.
+SCRIPT_LAYOUTS: list[dict] = []
 
 
 _FIELD_MAP: dict[tuple[str, str], tuple] = {
@@ -311,6 +333,33 @@ def parse_client_version(text: str) -> str:
     return match.group(1) if match else ""
 
 
+def client_version_id(path: str) -> str:
+    """Install-folder version id ("version-c1f9...") from an executable path."""
+    match = _VERSION_ID.search(path or "")
+    return match.group(0).lower() if match else ""
+
+
+def set_live_version_id(version_id: str) -> None:
+    """Tell the offset pipeline which client version is actually running.
+
+    Re-applies the already-fetched headers with the matching version first and
+    rebuilds the bytecode layout candidates.  No network traffic.
+    """
+    global _LIVE_VERSION_ID, _LOADED
+    version_id = (version_id or "").strip().lower()
+    if not version_id or version_id == _LIVE_VERSION_ID:
+        return
+    _LIVE_VERSION_ID = version_id
+    with _LOCK:
+        if _SOURCE_HEADERS:
+            applied = _apply_entries(_ordered_entries())
+            _LOADED = applied > 0
+
+
+def live_version_id() -> str:
+    return _LIVE_VERSION_ID
+
+
 def _assign(path: tuple, value: int) -> None:
     target = path[0]
     for attr in path[1:-1]:
@@ -354,36 +403,130 @@ def _fetch(url: str, timeout: float) -> str:
         return response.read().decode("utf-8", "replace")
 
 
+def _source_name(url: str) -> str:
+    rest = url.split("://", 1)[-1]
+    host = rest.split("/", 1)[0]
+    name = rest.rsplit("/", 1)[-1]
+    return f"{host}/{name}" if host and name and host != name else (name or url)
+
+
+def _header_layout(values: dict[str, dict[str, int]], source: str,
+                   version: str):
+    """Bytecode struct layout described by one header, None if incomplete."""
+    mod = {k.lower(): v for k, v in values.get("modulescript", {}).items()}
+    bc = {k.lower(): v for k, v in values.get("bytecode", {}).items()}
+    module_bytecode = mod.get("bytecode")
+    pointer = bc.get("pointer")
+    size = bc.get("size")
+    if not module_bytecode or not pointer or not size:
+        return None
+    return {
+        "module_bytecode": module_bytecode,
+        "pointer": pointer,
+        "size": size,
+        "capacity": bc.get("capacity"),
+        "cache_key": bc.get("cachekey"),
+        "source": source,
+        "version": version,
+    }
+
+
+def _ordered_entries(entries=None):
+    """Headers matching the live client version first, then the rest."""
+    entries = list(_SOURCE_HEADERS if entries is None else entries)
+    if not _LIVE_VERSION_ID:
+        return entries
+    matched = [e for e in entries if (e[1] or "").lower() == _LIVE_VERSION_ID]
+    if not matched:
+        return entries
+    rest = [e for e in entries if (e[1] or "").lower() != _LIVE_VERSION_ID]
+    return matched + rest
+
+
+def _rebuild_layouts(entries) -> None:
+    layouts: list[dict] = []
+    index: dict[tuple, int] = {}
+    for url, version, values in entries:
+        layout = _header_layout(values, _source_name(url), version)
+        if layout is None:
+            continue
+        key = (layout["module_bytecode"], layout["pointer"], layout["size"],
+               layout["capacity"], layout["cache_key"])
+        if key in index:
+            layouts[index[key]]["votes"] += 1
+            continue
+        layout["votes"] = 1
+        index[key] = len(layouts)
+        layouts.append(layout)
+    layouts.sort(key=lambda item: -item["votes"])
+    SCRIPT_LAYOUTS[:] = layouts
+
+
+def _apply_entries(entries) -> int:
+    """Apply majority-voted values from the ordered headers."""
+    global CLIENT_VERSION, LAST_SOURCE
+    _APPLIED.clear()
+    client_version = ""
+    loaded: list[str] = []
+    votes: dict[tuple[str, str], dict[int, list[int]]] = {}
+    for order, (url, version, values) in enumerate(entries):
+        if not client_version and version:
+            client_version = version
+        loaded.append(_source_name(url))
+        for namespace, fields in values.items():
+            for name, value in fields.items():
+                key = (namespace, name.lower())
+                if key not in _FIELD_MAP:
+                    continue
+                bucket = votes.setdefault(key, {})
+                slot = bucket.setdefault(value, [0, order])
+                slot[0] += 1
+                slot[1] = min(slot[1], order)
+
+    applied = 0
+    for key, bucket in votes.items():
+        value = max(bucket.items(), key=lambda kv: (kv[1][0], -kv[1][1]))[0]
+        _assign(_FIELD_MAP[key], value)
+        _APPLIED.add(f"{key[0]}.{key[1]}")
+        applied += 1
+
+    _rebuild_layouts(entries)
+    CLIENT_VERSION = client_version
+    LAST_SOURCE = ", ".join(loaded)
+    return applied
+
+
 def refresh(url: str | None = None, timeout: float | None = None) -> bool:
     """Fetch the header chain and apply it. Returns True if anything landed."""
-    global _LOADED, CLIENT_VERSION, LAST_SOURCE
+    global _LOADED
     if OFFLINE:
         return False
 
     urls = [url] if url else _source_urls()
     timeout = OFFSETS_TIMEOUT if timeout is None else timeout
-    applied = 0
-    loaded: list[str] = []
+    results: list = [None] * len(urls)
 
+    def fetch_one(index: int, source: str) -> None:
+        try:
+            text = _fetch(source, timeout)
+        except Exception:
+            return
+        results[index] = (source, parse_client_version(text), parse_header(text))
+
+    if len(urls) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(4, len(urls))) as pool:
+            list(pool.map(lambda pair: fetch_one(*pair), enumerate(urls)))
+    else:
+        for pair in enumerate(urls):
+            fetch_one(*pair)
+
+    entries = [item for item in results if item is not None]
     with _LOCK:
-        _APPLIED.clear()
-        CLIENT_VERSION = ""
-        LAST_SOURCE = ""
-        for index, source in enumerate(urls):
-            try:
-                text = _fetch(source, timeout)
-            except Exception:
-                continue
-            version = parse_client_version(text)
-            if version:
-                CLIENT_VERSION = version
-            count = _apply(parse_header(text), fill_only=(index > 0))
-            if count:
-                applied += count
-                loaded.append(source.rsplit("/", 1)[-1] or source)
-        LAST_SOURCE = ", ".join(loaded)
+        _SOURCE_HEADERS[:] = entries
+        applied = _apply_entries(_ordered_entries(entries))
         _LOADED = applied > 0
-        return _LOADED
+    return _LOADED
 
 
 def ensure_loaded(force: bool = False) -> bool:
@@ -1056,6 +1199,10 @@ __all__ = (
     "visualengine",
     "CLIENT_VERSION",
     "LAST_SOURCE",
+    "SCRIPT_LAYOUTS",
+    "client_version_id",
+    "set_live_version_id",
+    "live_version_id",
     "ensure_loaded",
     "refresh",
     "dump_offsets",

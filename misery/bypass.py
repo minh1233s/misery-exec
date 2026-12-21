@@ -20,6 +20,7 @@ from typing import List, Optional, Tuple
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 
 # rights
 PROCESS_DUP_HANDLE = 0x0040
@@ -28,6 +29,10 @@ PROCESS_VM_READ = 0x0010
 PROCESS_VM_WRITE = 0x0020
 PROCESS_VM_OPERATION = 0x0008
 PROCESS_QUERY_INFORMATION = 0x0400
+PROCESS_ALL_ACCESS = 0x1FFFFF
+
+NEEDED_RW = PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION
+NEEDED_QUERY = PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION
 
 DUPLICATE_SAME_ACCESS = 0x0002
 SystemExtendedHandleInformation = 0x40
@@ -40,7 +45,7 @@ _ntquery.argtypes = [
     wintypes.ULONG,
     ctypes.POINTER(wintypes.ULONG),
 ]
-_ntquery.restype = ctypes.c_int32
+_ntquery.restype = ctypes.c_long  # NTSTATUS
 
 _ntdup = kernel32.DuplicateHandle
 _ntdup.argtypes = [
@@ -64,6 +69,70 @@ kernel32.GetCurrentProcess.argtypes = []
 kernel32.GetCurrentProcess.restype = wintypes.HANDLE  # pseudo-handle -1; NULL is not valid for DuplicateHandle
 kernel32.GetCurrentProcessId.argtypes = []
 kernel32.GetCurrentProcessId.restype = wintypes.DWORD
+kernel32.GetLastError.argtypes = []
+kernel32.GetLastError.restype = wintypes.DWORD
+
+# --- debug privilege (best effort) -----------------------------------------
+TOKEN_ADJUST_PRIVILEGES = 0x0020
+TOKEN_QUERY = 0x0008
+SE_PRIVILEGE_ENABLED = 0x00000002
+
+
+class LUID(ctypes.Structure):
+    _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+
+class LUID_AND_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [("Luid", LUID), ("Attributes", wintypes.DWORD)]
+
+
+class TOKEN_PRIVILEGES(ctypes.Structure):
+    _fields_ = [
+        ("PrivilegeCount", wintypes.DWORD),
+        ("Privileges", LUID_AND_ATTRIBUTES * 1),
+    ]
+
+
+advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+advapi32.OpenProcessToken.restype = wintypes.BOOL
+advapi32.LookupPrivilegeValueW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.POINTER(LUID)]
+advapi32.LookupPrivilegeValueW.restype = wintypes.BOOL
+advapi32.AdjustTokenPrivileges.argtypes = [
+    wintypes.HANDLE, wintypes.BOOL, ctypes.POINTER(TOKEN_PRIVILEGES),
+    wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+]
+advapi32.AdjustTokenPrivileges.restype = wintypes.BOOL
+
+_DEBUG_PRIV_ENABLED = False
+
+
+def enable_debug_privilege() -> bool:
+    """Enable SeDebugPrivilege for this process. Best effort."""
+    global _DEBUG_PRIV_ENABLED
+    if _DEBUG_PRIV_ENABLED:
+        return True
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(
+            kernel32.GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            ctypes.byref(token)):
+        return False
+    try:
+        luid = LUID()
+        if not advapi32.LookupPrivilegeValueW(None, "SeDebugPrivilege", ctypes.byref(luid)):
+            return False
+        tp = TOKEN_PRIVILEGES()
+        tp.PrivilegeCount = 1
+        tp.Privileges[0].Luid = luid
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED
+        if not advapi32.AdjustTokenPrivileges(token, False, ctypes.byref(tp), 0, None, None):
+            return False
+        # AdjustTokenPrivileges can "succeed" while not granting the privilege.
+        err = kernel32.GetLastError()
+        _DEBUG_PRIV_ENABLED = (err == 0)
+        return _DEBUG_PRIV_ENABLED
+    finally:
+        kernel32.CloseHandle(token)
 
 
 class SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX(ctypes.Structure):
@@ -92,11 +161,15 @@ def _snapshot_handle_table() -> Optional[bytes]:
         need = wintypes.ULONG(0)
         st = _ntquery(SystemExtendedHandleInformation, buf, size,
                       ctypes.byref(need))
-        st &= 0xFFFFFFFF  # c_int32 restype: normalize NTSTATUS for compare
+        st = int(st) & 0xFFFFFFFF  # normalize NTSTATUS for compare
         if st == 0:
-            return buf.raw[:max(need.value, _HEADER)]
+            return buf.raw[:max(int(need.value), _HEADER)]
         if st == 0xC0000004:  # STATUS_INFO_LENGTH_MISMATCH -> grow and retry
-            size *= 2
+            size = max(size * 2, int(need.value) + 0x10000)
+            continue
+        # STATUS_INFO_LENGTH_MISMATCH can also be reported as 0x80000005 in some cases
+        if st == 0x80000005:
+            size = max(size * 2, int(need.value) + 0x10000)
             continue
         return None
     return None
@@ -146,7 +219,8 @@ def _entry_lookup(table: bytes, holder_pid: int, handle_value: int) -> Optional[
 
 def _target_candidates(table: bytes, target_pid: int,
                        process_type: int,
-                       object_ptr: int = 0) -> List[Tuple[int, int, int]]:
+                       object_ptr: int = 0,
+                       need_access: int = NEEDED_RW) -> List[Tuple[int, int, int]]:
     """Yield (holder_pid, handle_value, granted_access) for handles to target.
 
     With object_ptr set, only entries whose kernel object address matches are
@@ -167,18 +241,20 @@ def _target_candidates(table: bytes, target_pid: int,
             continue
         if object_ptr and int(e.Object or 0) != object_ptr:
             continue
-        # only handles with read rights, and some query right so we can verify
-        if not (e.GrantedAccess & PROCESS_VM_READ):
+        access = int(e.GrantedAccess)
+        # must have all requested VM rights and some query right so we can
+        # verify the duplicated handle points at the target pid
+        if (access & need_access) != need_access:
             continue
-        if not (e.GrantedAccess & (PROCESS_QUERY_INFORMATION |
-                                   PROCESS_QUERY_LIMITED_INFORMATION)):
+        if not (access & NEEDED_QUERY):
             continue
         # pid 0/4 (Idle/System) refuse PROCESS_DUP_HANDLE -- skip early
         if e.ProcessId in (0, 4):
             continue
-        out.append((int(e.ProcessId), int(e.Handle), int(e.GrantedAccess)))
-    # strongest access first: full rights beat read-only
-    out.sort(key=lambda t: bin(t[2]).count("1"), reverse=True)
+        out.append((int(e.ProcessId), int(e.Handle), access))
+    # strongest access first: prefer ALL_ACCESS/full, then richer masks
+    out.sort(key=lambda t: (1 if (t[2] & PROCESS_ALL_ACCESS) == PROCESS_ALL_ACCESS else 0,
+                            bin(t[2]).count("1")), reverse=True)
     return out
 
 
@@ -201,12 +277,13 @@ def _dup_from_holder(holder_pid: int, source_handle: int,
         if got != target_pid:
             kernel32.CloseHandle(dup)
             return None
-        return dup.value
+        return int(dup.value)
     finally:
         kernel32.CloseHandle(holder)
 
 
-def acquire_handle(pid: int, max_candidates: int = 64) -> Tuple[Optional[int], str]:
+def acquire_handle(pid: int, max_candidates: int = 64,
+                   need_access: int = NEEDED_RW) -> Tuple[Optional[int], str]:
     """Scan the system handle table and duplicate a usable handle to pid.
 
     Path 1: seed ourselves with any handle to pid (even a rights-stripped
@@ -217,6 +294,7 @@ def acquire_handle(pid: int, max_candidates: int = 64) -> Tuple[Optional[int], s
 
     Returns (handle, method).  method is "" on failure.
     """
+    enable_debug_privilege()
     self_pid = kernel32.GetCurrentProcessId()
     process_type = _process_type_index(self_pid)
 
@@ -231,12 +309,12 @@ def acquire_handle(pid: int, max_candidates: int = 64) -> Tuple[Optional[int], s
     tried = 0
     if seed:
         try:
-            obj = _entry_lookup(table, self_pid, seed)
+            obj = _entry_lookup(table, self_pid, int(seed))
         finally:
             kernel32.CloseHandle(seed)
         if obj:
             for holder_pid, src, _access in _target_candidates(
-                    table, pid, process_type, obj):
+                    table, pid, process_type, obj, need_access):
                 if tried >= max_candidates:
                     break
                 tried += 1
@@ -245,7 +323,7 @@ def acquire_handle(pid: int, max_candidates: int = 64) -> Tuple[Optional[int], s
                     return dup, f"dup:{holder_pid}"
 
     # fallback: blind dup, verified by pid
-    for holder_pid, src, _access in _target_candidates(table, pid, process_type):
+    for holder_pid, src, _access in _target_candidates(table, pid, process_type, 0, need_access):
         if tried >= max_candidates * 2:
             break
         tried += 1
