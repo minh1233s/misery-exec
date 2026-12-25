@@ -4371,6 +4371,9 @@ do
 end
 
 guard.__misery_client_ready = true
+-- the loadstring wrapper reads this to bind the executor env to compiled
+-- closures; `shared` survives into the module env of injected scripts
+guard.__misery_env = env
 
 return setmetatable({}, {
     __index = function()

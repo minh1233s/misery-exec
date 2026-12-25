@@ -261,7 +261,35 @@ def prepare_function(source: str) -> bytes:
     # routes print/warn through the console queue, and a local shim shadows the
     # real global, making `print` look like a Lua closure to UNC probes
     # (iscclosure/islclosure/isexecutorclosure).
-    wrapped = "return function(...)\n" + protectors.apply(source) + "\nend"
+    #
+    # The wrapper binds the executor env to the inner closure.  Older clients
+    # honour setfenv on closures handed back by debug.loadmodule; newer ones can
+    # silently ignore it, which leaves the body running in the client's module
+    # env where every executor global is nil.  When setfenv does not stick, the
+    # wrapper copies the executor keys into the module env instead, so the body
+    # resolves them either way.  init.lua publishes the env on `shared`.
+    wrapped = (
+        "local __misery_env = (shared or {}).__misery_env\n"
+        "local __misery_inner = function(...)\n"
+        + protectors.apply(source)
+        + "\nend\n"
+        "if __misery_env then\n"
+        "    pcall(setfenv, __misery_inner, __misery_env)\n"
+        "    if getfenv(__misery_inner) ~= __misery_env then\n"
+        "        pcall(function()\n"
+        "            local __misery_menv = getfenv(0)\n"
+        "            if type(__misery_menv) == \"table\" then\n"
+        "                for __misery_k, __misery_v in pairs(__misery_env) do\n"
+        "                    if __misery_menv[__misery_k] == nil then\n"
+        "                        __misery_menv[__misery_k] = __misery_v\n"
+        "                    end\n"
+        "                end\n"
+        "            end\n"
+        "        end)\n"
+        "    end\n"
+        "end\n"
+        "return __misery_inner"
+    )
     key, cached = _lookup_payload("function", wrapped)
     if cached is not None:
         return cached
