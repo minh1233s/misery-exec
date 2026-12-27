@@ -669,8 +669,13 @@ class Bridge:
         if revert is None:
             return "bytecode write failed"
 
-        ptr = self.injector.mem.read_u64(mod.address + offsets.script.modulescript.pointer)
-        written = self.injector.mem.read_u64(ptr + offsets.script.size) if ptr else 0
+        # Verify through the exact struct/layout set_bytecode resolved, not the
+        # static offsets table: the live module may use a different layout and
+        # the old check read a zero at the wrong field, reporting a false
+        # "size mismatch" and reverting a perfectly good write.
+        ptr = getattr(revert, "ptr", 0)
+        size_offset = getattr(revert, "size_offset", offsets.script.size)
+        written = self.injector.mem.read_u64(ptr + size_offset) if ptr else 0
         if written != len(payload):
             revert()
             return f"bytecode size mismatch ({written} != {len(payload)})"
