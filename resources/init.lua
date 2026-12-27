@@ -14,7 +14,7 @@ local RunService = game:GetService("RunService")
 
 local about = {
     Name = "misery",
-    Version = "1.4.0",
+    Version = "1.4.1",
     Website = "https://github.com/misery",
 }
 
@@ -3390,12 +3390,30 @@ local function clone_module(name)
                 end
             end
         end
-        if #module_templates > 0 then
-            module = module_templates[math.random(1, #module_templates)]:Clone()
-            module:ClearAllChildren()
-            module.Name = name
-            module.Parent = loadstring_folder
-        end
+    end
+    if not module_templates then
+        module_templates = {}
+    end
+    -- newer clients moved the package tree; any loaded ModuleScript under
+    -- CoreGui.RobloxGui.Modules is an equally valid bytecode host
+    if #module_templates == 0 then
+        pcall(function()
+            local robux_gui = CoreGui:FindFirstChild("RobloxGui")
+            local modules = robux_gui and robux_gui:FindFirstChild("Modules")
+            if modules then
+                for _, descendant in ipairs(modules:GetDescendants()) do
+                    if descendant:IsA("ModuleScript") and descendant ~= container then
+                        module_templates[#module_templates + 1] = descendant
+                    end
+                end
+            end
+        end)
+    end
+    if #module_templates > 0 then
+        module = module_templates[math.random(1, #module_templates)]:Clone()
+        module:ClearAllChildren()
+        module.Name = name
+        module.Parent = loadstring_folder
     end
     if not module then
         -- no CorePackages template on this client: a fresh ModuleScript is a
@@ -3436,11 +3454,23 @@ end
 local function run_module(module)
     local ok, fn = load_module_fn(module)
     if not ok or type(fn) ~= "function" then
+        -- fall back to require() when debug.loadmodule refuses the host
+        local ok2, fn2 = pcall(require, module)
+        if ok2 and type(fn2) == "function" then
+            ok, fn = true, fn2
+        elseif ok2 then
+            -- require already executed the module and returned its value
+            return true
+        end
+    end
+    if not ok or type(fn) ~= "function" then
         -- debug.loadmodule can still refuse a template (or be unavailable);
-        -- hand the script back so the next poll retries a new template
-        base_print("[misery] module load failed: " .. tostring(fn))
+        -- report why and hand the script back so the next poll retries
+        local why = "module load failed: " .. tostring(fn)
+        base_print("[misery] " .. why)
         pcall(function()
-            post("/send?c=requeue&pid=" .. CLIENT_PID, "", 5000)
+            post("/send?c=rc&t=err&pid=" .. CLIENT_PID, why, 5000)
+            post("/send?c=requeue&pid=" .. CLIENT_PID, why, 5000)
         end)
         return false
     end
@@ -3474,6 +3504,12 @@ local function run_pending()
     end
     if not response or tonumber(response.StatusCode) ~= 200 then
         module:Destroy()
+        local why = "compile request failed: "
+            .. tostring(response and response.StatusCode or "no response")
+            .. " " .. tostring(response and response.Body or "")
+        pcall(function()
+            post("/send?c=rc&t=err&pid=" .. CLIENT_PID, why, 5000)
+        end)
         return false
     end
 

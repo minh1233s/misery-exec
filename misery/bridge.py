@@ -43,6 +43,8 @@ class Bridge:
         # can put it back at the front of the queue instead of losing it
         self._inflight = None
         self._inflight_ts = 0.0
+        self._inflight_tries = 0
+        self._saw_poller = False
         self.httpd = None
         self.thread = None
         self.last_output = []
@@ -74,7 +76,7 @@ class Bridge:
                 return None
             return self.pending.pop(0)
 
-    def requeue(self, source: str | None = None):
+    def requeue(self, source: str | None = None, reason: str = ""):
         """Put a failed script back at the front so the next poll retries it."""
         with self.cond:
             if source is None:
@@ -82,6 +84,18 @@ class Bridge:
                 self._inflight = None
             if source is None:
                 return False
+            self._inflight_tries += 1
+            if self._inflight_tries > 4:
+                self._inflight_tries = 0
+                self.emit(
+                    "[misery] script did not start after 5 attempts"
+                    + (f": {reason}" if reason else "")
+                )
+                return False
+            if reason:
+                self.emit(
+                    f"[misery] retrying script ({self._inflight_tries}/5): {reason}"
+                )
             self.pending.insert(0, source)
             self.cond.notify_all()
             return True
@@ -610,7 +624,7 @@ class Bridge:
                 # init.lua failed to run the last module (bad clone / stale
                 # template); retry it instead of leaving the editor waiting
                 # forever on a script that vanished from the queue.
-                self.requeue()
+                self.requeue(reason=body.decode("utf-8", "replace") or one("e"))
                 return 200, b"ok"
 
             if cmd in ("um", "lm", "mrst", "lmflag", "input", "mem"):
@@ -727,6 +741,9 @@ class Bridge:
 
                 if path == "/ls":
                     bridge.stats["ls"] += 1
+                    if not bridge._saw_poller:
+                        bridge._saw_poller = True
+                        bridge.emit("[misery] in-game poller connected")
                     # Long-poll: hold the request until a script is queued.
                     # The client used to call this every frame (~200 req/s);
                     # capping it at a few polls per second keeps the Python
@@ -774,9 +791,10 @@ class Bridge:
                         # script; compile errors are final and are dropped
                         if ("not found" in err or "write failed" in err
                                 or "size mismatch" in err):
-                            bridge.requeue(source)
+                            bridge.requeue(reason=err)
                         else:
                             bridge._inflight = None
+                            bridge.emit(f"[misery] compile error: {err}")
                         self._send(status, err.encode())
                     else:
                         self._send(200, b"ok")
@@ -790,6 +808,10 @@ class Bridge:
                     if not source:
                         self._send(400, b"empty script")
                         return
+                    if not bridge._saw_poller:
+                        bridge.emit(
+                            "[misery] warning: in-game poller has not connected yet"
+                        )
                     bridge.enqueue(source)
                     self._send(200, b"queued")
                     return
