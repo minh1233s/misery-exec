@@ -39,6 +39,10 @@ class Bridge:
         self.pending = []
         self.lock = threading.Lock()
         self.cond = threading.Condition(self.lock)
+        # last script handed to a poller; kept so a failed in-game module load
+        # can put it back at the front of the queue instead of losing it
+        self._inflight = None
+        self._inflight_ts = 0.0
         self.httpd = None
         self.thread = None
         self.last_output = []
@@ -69,6 +73,18 @@ class Bridge:
             if not self.pending:
                 return None
             return self.pending.pop(0)
+
+    def requeue(self, source: str | None = None):
+        """Put a failed script back at the front so the next poll retries it."""
+        with self.cond:
+            if source is None:
+                source = self._inflight
+                self._inflight = None
+            if source is None:
+                return False
+            self.pending.insert(0, source)
+            self.cond.notify_all()
+            return True
 
     def has_pending(self) -> bool:
         with self.lock:
@@ -590,7 +606,14 @@ class Bridge:
             if cmd == "strings":
                 return 200, b""
 
-            if cmd in ("um", "lm", "mrst", "requeue", "lmflag", "input", "mem"):
+            if cmd == "requeue":
+                # init.lua failed to run the last module (bad clone / stale
+                # template); retry it instead of leaving the editor waiting
+                # forever on a script that vanished from the queue.
+                self.requeue()
+                return 200, b"ok"
+
+            if cmd in ("um", "lm", "mrst", "lmflag", "input", "mem"):
                 return 200, b"ok"
 
             return 404, b"unknown command"
@@ -736,6 +759,8 @@ class Bridge:
                         bridge.stats["errors"] += 1
                         bridge.last_error = "nothing pending"
                         return
+                    bridge._inflight = source
+                    bridge._inflight_ts = time.time()
                     try:
                         err = bridge.set_module_script(n, source)
                     except Exception as exc:
@@ -744,6 +769,14 @@ class Bridge:
                         bridge.stats["errors"] += 1
                         bridge.last_error = err
                         status = 404 if "not found" in err else 400
+                        # a transient miss (folder/module not visible yet, or a
+                        # bytecode write that did not land) must not eat the
+                        # script; compile errors are final and are dropped
+                        if ("not found" in err or "write failed" in err
+                                or "size mismatch" in err):
+                            bridge.requeue(source)
+                        else:
+                            bridge._inflight = None
                         self._send(status, err.encode())
                     else:
                         self._send(200, b"ok")
