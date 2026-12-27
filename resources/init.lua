@@ -14,7 +14,7 @@ local RunService = game:GetService("RunService")
 
 local about = {
     Name = "misery",
-    Version = "1.2.0",
+    Version = "1.3.1",
     Website = "https://github.com/misery",
 }
 
@@ -3376,23 +3376,34 @@ end
 local module_templates = nil
 
 local function clone_module(name)
-    local packages = game:GetService("CorePackages"):FindFirstChild("Packages")
-    if not packages then return nil end
-
-    if not module_templates then
-        module_templates = {}
-        for _, descendant in ipairs(packages:GetDescendants()) do
-            if descendant:IsA("ModuleScript") then
-                module_templates[#module_templates + 1] = descendant
+    local module = nil
+    local ok, packages = pcall(function()
+        local core_packages = game:GetService("CorePackages")
+        return core_packages and core_packages:FindFirstChild("Packages")
+    end)
+    if ok and packages then
+        if not module_templates then
+            module_templates = {}
+            for _, descendant in ipairs(packages:GetDescendants()) do
+                if descendant:IsA("ModuleScript") then
+                    module_templates[#module_templates + 1] = descendant
+                end
             end
         end
+        if #module_templates > 0 then
+            module = module_templates[math.random(1, #module_templates)]:Clone()
+            module:ClearAllChildren()
+            module.Name = name
+            module.Parent = loadstring_folder
+        end
     end
-    if #module_templates == 0 then return nil end
-
-    local module = module_templates[math.random(1, #module_templates)]:Clone()
-    module:ClearAllChildren()
-    module.Name = name
-    module.Parent = loadstring_folder
+    if not module then
+        -- no CorePackages template on this client: a fresh ModuleScript is a
+        -- valid host for the injected bytecode, and the bridge finds it by name
+        module = Instance.new("ModuleScript")
+        module.Name = name
+        module.Parent = loadstring_folder
+    end
     task.wait() -- let the instance tree update before the external looks for it
     return module
 end
@@ -3473,7 +3484,7 @@ local function run_pending()
     return true
 end
 
-env.loadstring = function(source, chunk_name)
+env.loadstring = function(source, chunk_name, _mode, target_env)
     local name = "misery_" .. tostring(math.random(1, 1000000000))
     local module = clone_module(name)
     if not module then
@@ -3502,6 +3513,10 @@ env.loadstring = function(source, chunk_name)
     end
 
     setfenv(fn, env)
+    -- Lua 5.1 style loadstring(src, name, mode, env): an explicit env wins
+    if type(target_env) == "table" then
+        pcall(setfenv, fn, target_env)
+    end
     return fn
 end
 
