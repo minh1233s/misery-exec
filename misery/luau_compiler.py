@@ -1893,10 +1893,19 @@ class FuncState:
             return self.const_map[key]
         self.consts.append(c)
         idx = len(self.consts) - 1
-        if idx > 0xFFFF:
+        # LOADK only carries a 16-bit index; bigger tables use LOADKX + AUX
+        # (32-bit index), same as the reference Luau compiler.
+        if idx > 0x7FFFFF:
             raise CompileError("too many constants")
         self.const_map[key] = idx
         return idx
+
+    def emit_loadk(self, target: int, k: int):
+        if k <= 0xFFFF:
+            self.emit_ad("LOADK", target, k)
+        else:
+            self.emit_ad("LOADKX", target, 0)
+            self.emit_aux(k)
 
     def str_const(self, s: str) -> int:
         self.c.strings.add(s)
@@ -1984,11 +1993,11 @@ class FuncState:
                 self.emit_ad("LOADN", target, int(v))
             else:
                 k = self.num_const(v)
-                self.emit_ad("LOADK", target, k)
+                self.emit_loadk(target, k)
             return
         if cls is String:
             k = self.str_const(node.value)
-            self.emit_ad("LOADK", target, k)
+            self.emit_loadk(target, k)
             return
         if cls is Vararg:
             self.emit_abc("GETVARARGS", target, 2); return
@@ -2388,7 +2397,7 @@ class FuncState:
         nk = self.str_const(name)
         self.internal_consts.add(nk)
         nreg = self.alloc_reg()
-        self.emit_ad("LOADK", nreg, nk)
+        self.emit_loadk(nreg, nk)
         skip = self.new_label()
         self.emit_jump("JUMPIFNOT", freg, skip)
         self.emit_abc("CALL", freg, 3, 1)
