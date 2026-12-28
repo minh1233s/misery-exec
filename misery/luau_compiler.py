@@ -909,8 +909,6 @@ class Parser:
                 return self.parse_const()
         if t.kind == "keyword":
             if v == "if":
-                if self._local_condition_start(1):
-                    return self.parse_if_local()
                 return self.parse_if()
             if v == "while":
                 if self._local_condition_start(1):
@@ -1305,15 +1303,27 @@ class Parser:
     def parse_if(self):
         self.lx.expect("if")
         branches = []
-        cond = self.expr()
-        self.lx.expect("then")
-        branches.append((cond, self.block()))
+        any_local = False
+
+        def branch_head():
+            nonlocal any_local
+            name = None
+            # `if const x = expr then` / `elseif const x = expr then`
+            if self._local_condition_start():
+                self.lx.next()  # local / const
+                name = self.lx.expect_name()
+                self._skip_annotation()
+                self.lx.expect("=")
+                any_local = True
+            cond = self.expr()
+            self.lx.expect("then")
+            return name, cond, self.block()
+
+        branches.append(branch_head())
         orelse = None
         while True:
             if self.lx.accept("elseif"):
-                c = self.expr()
-                self.lx.expect("then")
-                branches.append((c, self.block()))
+                branches.append(branch_head())
             elif self.lx.accept("else"):
                 orelse = self.block()
                 self.lx.expect("end")
@@ -1321,7 +1331,9 @@ class Parser:
             else:
                 self.lx.expect("end")
                 break
-        return If(branches, orelse)
+        if any_local:
+            return IfLocal(branches, orelse)
+        return If([(c, b) for _n, c, b in branches], orelse)
 
     def parse_for(self):
         self.lx.expect("for")
