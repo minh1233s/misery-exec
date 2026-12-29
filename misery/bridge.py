@@ -22,12 +22,14 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from . import bytecode, offsets
+from . import window as win
 from .decompiler import Decompiler
 from .instance import Instance
 
 _WORKSPACE = (
     Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "misery" / "workspace"
 )
+_BLOCKED_SENTINEL = _WORKSPACE / "__blocked__"
 
 
 class Bridge:
@@ -140,17 +142,21 @@ class Bridge:
                 pass
 
     # -- filesystem --------------------------------------------------------
-    def _path_for(self, raw: str) -> Path:
+    def _resolve_path(self, raw: str) -> tuple[Path, bool]:
+        """Return (workspace path, blocked). Blocked = escape attempt."""
         text = (raw or "").replace("\\", "/")
         p = Path(text)
         if p.is_absolute() or text.startswith("/"):
-            return _WORKSPACE / "__blocked__"
+            return _BLOCKED_SENTINEL, True
         candidate = (_WORKSPACE / p).resolve()
         try:
             candidate.relative_to(_WORKSPACE.resolve())
         except ValueError:
-            return _WORKSPACE / "__blocked__"
-        return candidate
+            return _BLOCKED_SENTINEL, True
+        return candidate, False
+
+    def _path_for(self, raw: str) -> Path:
+        return self._resolve_path(raw)[0]
 
     # -- pointer objects (init.lua's ObjectValue pool) ---------------------
     def _resolve_pointer(self, guid: str):
@@ -464,14 +470,29 @@ class Bridge:
                 )
 
             if cmd == "rf":
+                path, blocked = self._resolve_path(one("p"))
+                if blocked:
+                    return 404, b""
                 try:
-                    return 200, self._path_for(one("p")).read_bytes()
+                    data = path.read_bytes()
                 except OSError:
                     return 404, b""
+                if one("b64"):
+                    return 200, base64.b64encode(data)
+                return 200, data
 
             if cmd == "wf":
+                path, blocked = self._resolve_path(one("p"))
+                # an escape attempt must fail loudly: a silent redirect makes
+                # writefile report success for a path that never landed
+                if blocked:
+                    return 403, b"path escapes the workspace"
+                if one("b64"):
+                    try:
+                        body = base64.b64decode(body, validate=False)
+                    except Exception as exc:
+                        return 400, f"bad base64: {exc}".encode()
                 try:
-                    path = self._path_for(one("p"))
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(body)
                     return 200, b"ok"
@@ -506,14 +527,19 @@ class Bridge:
                 return 200, b"none"
 
             if cmd == "mf":
+                path, blocked = self._resolve_path(one("p"))
+                if blocked:
+                    return 403, b"path escapes the workspace"
                 try:
-                    self._path_for(one("p")).mkdir(parents=True, exist_ok=True)
+                    path.mkdir(parents=True, exist_ok=True)
                     return 200, b"ok"
                 except OSError as exc:
                     return 500, str(exc).encode()
 
             if cmd in ("df", "dfl"):
-                path = self._path_for(one("p"))
+                path, blocked = self._resolve_path(one("p"))
+                if blocked:
+                    return 403, b"path escapes the workspace"
                 try:
                     resolved = path.resolve()
                     root = _WORKSPACE.resolve()
@@ -536,6 +562,15 @@ class Bridge:
 
             if cmd == "hwid":
                 return 200, self._hwid().encode()
+
+            if cmd == "fg":
+                # isrbxactive: the host knows which window really has focus
+                hwnd = getattr(self.injector, "hwnd", None)
+                try:
+                    active = bool(hwnd) and win.is_foreground(hwnd)
+                except Exception:
+                    active = False
+                return 200, (b"1" if active else b"0")
 
             if cmd == "clip":
                 ok = self._set_clipboard(body.decode("utf-8", "replace"))

@@ -60,6 +60,8 @@ user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
 user32.SendMessageW.restype = wintypes.LPARAM
 user32.IsWindow.argtypes = [wintypes.HWND]
 user32.IsWindow.restype = wintypes.BOOL
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wintypes.HWND
 user32.IsIconic.argtypes = [wintypes.HWND]
 user32.IsIconic.restype = wintypes.BOOL
 user32.IsZoomed.argtypes = [wintypes.HWND]
@@ -117,6 +119,13 @@ def find_main_window(pid: int):
             best_area = area
             best = hwnd
     return best
+
+
+def is_foreground(hwnd) -> bool:
+    """True when the given window is the foreground window."""
+    if not hwnd or not user32.IsWindow(hwnd):
+        return False
+    return user32.GetForegroundWindow() == hwnd
 
 
 def restore_if_minimized(hwnd):

@@ -23,7 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_OUTPUT = ROOT / "dist" / "nuitka"
-VERSION = "1.4.4"
+VERSION = "1.4.5"
 EXE_SUFFIX = ".exe" if os.name == "nt" else ""
 
 RUNTIME_MODULES = (

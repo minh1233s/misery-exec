@@ -14,7 +14,7 @@ local RunService = game:GetService("RunService")
 
 local about = {
     Name = "misery",
-    Version = "1.4.4",
+    Version = "1.4.5",
     Website = "https://github.com/misery",
 }
 
@@ -335,24 +335,21 @@ env.__misery_set_profile = function(name, version)
 end
 
 do
-    local read_only = setmetatable({}, {
+    -- the real global env is writable by definition: scripts write into it.
+    -- mirror the game globals as raw keys so pairs() enumerates them, and let
+    -- new writes land in the table itself
+    local real_env = setmetatable({}, {
         __index = function(_, key)
             return base_env[key]
         end,
-        __newindex = function()
-            error("Not allowed to modify getrenv result", 2)
-        end,
-        __metatable = "The metatable is locked",
     })
 
-    -- the real global env is enumerable, so mirror the game globals as raw keys
-    -- instead of leaving the table empty behind an __index
     for key, value in pairs(base_env) do
-        rawset(read_only, key, value)
+        rawset(real_env, key, value)
     end
 
     env.getrenv = function()
-        return read_only
+        return real_env
     end
 end
 
@@ -803,8 +800,16 @@ do
         end,
         getconstant = function(fn, index)
             local record = closure_debug[fn]
-            if not record then return nil end
-            return record.constants[index]
+            if not record then
+                error("index out of range", 2)
+            end
+            local constants = record.constants
+            index = tonumber(index)
+            if type(index) ~= "number"
+                or index < 1 or index > #constants or index % 1 ~= 0 then
+                error("index out of range", 2)
+            end
+            return constants[index]
         end,
         getstack = function(level, index)
             local fn = real_debug.info((tonumber(level) or 1) + 1, "f")
@@ -816,8 +821,15 @@ do
         end,
         getupvalue = function(fn, index)
             local record = closure_debug[fn]
-            if not record then return nil end
+            if not record then
+                error("index out of range", 2)
+            end
             local values = record.get()
+            index = tonumber(index)
+            if type(index) ~= "number"
+                or index < 1 or index > #values or index % 1 ~= 0 then
+                error("index out of range", 2)
+            end
             return values[index]
         end,
         -- some scripts assume these exist even when the values are unavailable
@@ -867,13 +879,19 @@ do
 end
 
 -- files ---------------------------------------------------------------------
+-- the bridge speaks base64 on rf/wf: raw bodies can lose bytes on some
+-- HTTP stacks, and file tests compare every byte back
 
 local function read_file(path)
-    return rserver("c=rf&p=" .. url_encode(path), nil, 15000)
+    local encoded = rserver("c=rf&p=" .. url_encode(path) .. "&b64=1", nil, 15000)
+    if encoded == nil then return nil end
+    return env.base64.decode(encoded)
 end
 
 local function write_file(path, content)
-    return rserver("c=wf&p=" .. url_encode(path), tostring(content), 15000) ~= nil
+    return rserver(
+        "c=wf&p=" .. url_encode(path) .. "&b64=1",
+        env.base64.encode(tostring(content)), 15000) ~= nil
 end
 
 env.readfile = function(path)
@@ -1021,9 +1039,29 @@ env.request = do_request
 env.http_request = do_request
 env.http = { request = do_request }
 
-env.HttpGet = function(url)
-    local response = do_request({ Url = url, Method = "GET" })
-    return response.Body
+do
+    -- 2xx GET responses are cached per URL; NoCache (second arg) skips the
+    -- cache for that one request
+    local http_get_cache = {}
+
+    env.HttpGet = function(url, nocache)
+        url = tostring(url)
+        if not nocache then
+            local cached = http_get_cache[url]
+            if cached ~= nil then
+                return cached
+            end
+        end
+        local response = do_request({ Url = url, Method = "GET" })
+        if not response.Success then
+            return nil
+        end
+        local body = response.Body
+        if body ~= nil then
+            http_get_cache[url] = body
+        end
+        return body
+    end
 end
 
 env.HttpPost = function(url, body, content_type)
@@ -1173,8 +1211,8 @@ do
     end
 
     local overrides = {
-        HttpGet = function(_, url) return env.HttpGet(url) end,
-        HttpGetAsync = function(_, url) return env.HttpGet(url) end,
+        HttpGet = function(_, url, nocache) return env.HttpGet(url, nocache) end,
+        HttpGetAsync = function(_, url, nocache) return env.HttpGet(url, nocache) end,
         HttpPost = function(_, url, body, content_type) return env.HttpPost(url, body, content_type) end,
         HttpPostAsync = function(_, url, body, content_type) return env.HttpPost(url, body, content_type) end,
         GetService = function(_, name)
@@ -1239,7 +1277,9 @@ do
     namecall_state.real = real_game
 
     rawset(env, "game", proxy)
-    rawset(env, "_G", env)
+    -- _G is its own table, not the executor env: scripts and the UNC suite
+    -- expect _G.print to be nil
+    rawset(env, "_G", {})
 
     local base_typeof = base_env.typeof
     env.typeof = function(value)
@@ -1651,8 +1691,12 @@ env.gethui = function()
 end
 
 env.isrbxactive = function()
-    -- WindowFocused is not exposed on every client build, so fall back through
-    -- the input service flags and finally to "not minimised"
+    -- the host tracks the Roblox window, so ask it which window really has
+    -- focus before falling back to the input service flags
+    local result = rserver("c=fg", nil, 5000)
+    if result == "1" then return true end
+    if result == "0" then return false end
+
     local ok, focused = pcall(function()
         return UserInputService.WindowFocused
     end)
@@ -3199,16 +3243,35 @@ end
 do
     local implementation
 
+    -- the old luau/SynSaveInstance repo is gone; UniversalSynSaveInstance
+    -- moved, and codeberg hosts the current full chunk. fall back through
+    -- the github mirrors (the rbxlx loader) if codeberg is unreachable.
+    local SSI_SOURCES = {
+        "https://codeberg.org/phoriah/UniversalSynSaveInstance/raw/branch/main/saveinstance.luau",
+        "https://raw.githubusercontent.com/rbxlx/UniversalSynSaveInstance/main/saveinstance.luau",
+        "https://raw.githubusercontent.com/verysigmapro/UniversalSynSaveInstance-With-Save-Terrain/main/saveinstance.luau",
+    }
+
     env.saveinstance = function(options)
         if not implementation then
-            local source = env.HttpGet(
-                "https://raw.githubusercontent.com/luau/SynSaveInstance/main/saveinstance.luau")
+            local source
+            for _, url in SSI_SOURCES do
+                local ok, fetched = pcall(env.HttpGet, url, true)
+                if ok and type(fetched) == "string" and #fetched > 5000 then
+                    source = fetched
+                    break
+                end
+            end
             if type(source) ~= "string" or #source == 0 then
                 error("could not download saveinstance", 2)
             end
             local chunk, err = env.loadstring(source, "saveinstance")
             if not chunk then error(err or "loadstring failed", 2) end
             implementation = chunk()
+            if type(implementation) ~= "function" then
+                implementation = nil
+                error("saveinstance library returned no function", 2)
+            end
         end
         return implementation(options)
     end
