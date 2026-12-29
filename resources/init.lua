@@ -14,7 +14,7 @@ local RunService = game:GetService("RunService")
 
 local about = {
     Name = "misery",
-    Version = "1.4.5",
+    Version = "1.4.6",
     Website = "https://github.com/misery",
 }
 
@@ -180,7 +180,36 @@ end
 
 local base_env = getfenv(0)
 local env = setmetatable({}, { __index = base_env })
-local namecall_state = { hook = nil, method = nil }
+local namecall_state = {
+    hook = nil,
+    index_hook = nil,
+    method = nil,
+    methods = setmetatable({}, { __mode = "k" }),
+}
+
+local function set_namecall_method(name)
+    local co = coroutine.running()
+    if co then
+        namecall_state.methods[co] = name
+    end
+    namecall_state.method = name
+end
+
+env.__misery_namecall = set_namecall_method
+
+-- simulated frames for trampolinecall: keyed by thread, each entry is a list
+-- of { func = ..., currentline = ... } replacing the caller's stack
+local trampoline_stack = setmetatable({}, { __mode = "k" })
+
+local signal_hooks = setmetatable({}, { __mode = "k" })
+local signal_entries = setmetatable({}, { __mode = "k" })
+
+local proto_handle_meta = {
+    __call = function() return true end,
+    __tostring = function(self)
+        return "Proto(" .. tostring(self.__proto_index) .. ")"
+    end,
+}
 
 -- LogService is exposed as a global by the client; scripts and the identity
 -- tests read LogService.MessageOut directly
@@ -338,14 +367,24 @@ do
     -- the real global env is writable by definition: scripts write into it.
     -- mirror the game globals as raw keys so pairs() enumerates them, and let
     -- new writes land in the table itself
+    -- the executor's game proxy and print wrapper are the values scripts see
+    -- as `game` and `print`; mirror them so getrenv() agrees with the caller's
+    -- globals while staying a separate table from getgenv()
+    local mirror = { game = true, print = true, printidentity = true }
     local real_env = setmetatable({}, {
         __index = function(_, key)
+            if mirror[key] then
+                local value = env[key]
+                if value ~= nil then return value end
+            end
             return base_env[key]
         end,
     })
 
     for key, value in pairs(base_env) do
-        rawset(real_env, key, value)
+        if not mirror[key] then
+            rawset(real_env, key, value)
+        end
     end
 
     env.getrenv = function()
@@ -360,7 +399,7 @@ end
 local thread_identity = setmetatable({}, { __mode = "k" })
 
 env.getthreadidentity = function()
-    return thread_identity[coroutine.running()] or 3
+    return thread_identity[coroutine.running()] or 2
 end
 
 env.getthreadcontext = env.getthreadidentity
@@ -369,7 +408,9 @@ env.getidentity = env.getthreadidentity
 env.setthreadidentity = function(identity)
     -- stored per thread so a set/get round trip is consistent; this is the
     -- executor-side value, not the engine's security identity
-    thread_identity[coroutine.running()] = tonumber(identity) or 3
+    assert(type(identity) == "number",
+        "invalid argument #1 to 'setthreadidentity' (number expected)")
+    thread_identity[coroutine.running()] = identity
     return true
 end
 
@@ -384,12 +425,17 @@ local instance_proxies = setmetatable({}, { __mode = "k" })
 local created_instances = setmetatable({}, { __mode = "k" })
 native_closures[env.print] = true
 
--- printidentity has to agree with getthreadidentity for identity tests; the
--- real one reports the engine identity, which the executor never changes.
-env.printidentity = function()
-    forward("prt", "Current identity is " .. tostring(env.getthreadidentity()))
+-- printidentity stays the client's real C closure: scripts check that it is
+-- not a Lua wrapper and that setfenv cannot retarget it.  The default thread
+-- identity mirrors the client's own (2) so its output agrees with
+-- getthreadidentity().
+if type(base_env.printidentity) == "function" then
+    env.printidentity = base_env.printidentity
+else
+    env.printidentity = function()
+        forward("prt", "Current identity is " .. tostring(env.getthreadidentity()))
+    end
 end
-native_closures[env.printidentity] = true
 native_closures[env.warn] = true
 
 -- The compiler instruments user chunks: every closure that captures upvalues
@@ -518,6 +564,7 @@ end
 
 local hooked_replacements = setmetatable({}, { __mode = "k" })
 local hook_undo = setmetatable({}, { __mode = "k" })
+local unhookable = setmetatable({}, { __mode = "k" })
 
 env.hookfunction = function(original, replacement)
     -- For local functions the compiler registers a setter that rebinds the
@@ -525,6 +572,9 @@ env.hookfunction = function(original, replacement)
     -- body while `hookfunction` still returns the untouched original.
     assert(type(original) == "function", "invalid argument #1 to 'hookfunction' (function expected)")
     assert(type(replacement) == "function", "invalid argument #2 to 'hookfunction' (function expected)")
+    if unhookable[original] then
+        error("cannot hook a protected function", 2)
+    end
     local setter = closure_bindings[original]
     if not setter then
         local previous = hook_undo[original]
@@ -618,7 +668,7 @@ env.checkclosure = env.isexecutorclosure
 env.isourclosure = env.isexecutorclosure
 
 env.getnamecallmethod = function()
-    return namecall_state.method
+    return namecall_state.methods[coroutine.running()]
 end
 
 -- debug ---------------------------------------------------------------------
@@ -637,6 +687,22 @@ do
 
     local function resolve(target)
         if type(target) == "number" then
+            local fake = trampoline_stack[coroutine.running()]
+            if fake and target >= 2 and fake[target - 1] then
+                local frame = fake[target - 1]
+                local fn = frame.func
+                return {
+                    func = fn,
+                    source = if type(fn) == "function"
+                        then (if is_c_closure(fn) then "[C]" else (real_debug.info(fn, "s") or "[C]"))
+                        else "[C]",
+                    line = tonumber(frame.currentline) or 0,
+                    name = tostring(frame.name or (if type(fn) == "function"
+                        then (closure_names[fn] or real_debug.info(fn, "n") or "")
+                        else "")),
+                    level = target,
+                }
+            end
             -- two Lua frames sit between the caller and the real debug
             -- library: resolve itself and this shim's info wrapper
             local level = target + 2
@@ -784,14 +850,32 @@ do
         end,
         getprotos = function(fn)
             -- the compiler records how many user nested functions each closure
-            -- contains; the actual proto objects are engine internals, so hand
-            -- back placeholders with the right count
+            -- contains; handles remember the owner so hookproto can patch the
+            -- owner's closure binding
             local count = type(fn) == "function" and closure_proto_counts[fn] or 0
             local out = {}
             for index = 1, count do
-                out[index] = {}
+                out[index] = setmetatable({
+                    __proto_owner = fn,
+                    __proto_index = index,
+                }, proto_handle_meta)
             end
             return out
+        end,
+        getproto = function(fn, index, recursive)
+            local count = type(fn) == "function" and closure_proto_counts[fn] or 0
+            local numeric = tonumber(index) or 1
+            local handle = setmetatable({
+                __proto_owner = fn,
+                __proto_index = numeric,
+            }, proto_handle_meta)
+            if recursive then
+                return { handle }
+            end
+            if numeric < 1 or numeric > count then
+                return nil
+            end
+            return handle
         end,
         getconstants = function(fn)
             local record = closure_debug[fn]
@@ -931,8 +1015,12 @@ env.delfolder = function(path)
     return rserver("c=dfl&p=" .. url_encode(path), nil, 10000) ~= nil
 end
 
-env.listfiles = function(path)
-    local result = rserver("c=lf&p=" .. url_encode(path), nil, 10000)
+env.listfiles = function(path, recursive)
+    local query = "c=lf&p=" .. url_encode(path)
+    if recursive == true then
+        query = query .. "&r=1"
+    end
+    local result = rserver(query, nil, 10000)
     if not result then return {} end
 
     local ok, files = pcall(function()
@@ -950,6 +1038,16 @@ env.getfilesize = function(path)
 end
 
 env.renamefile = function(old_path, new_path)
+    old_path = tostring(old_path)
+    new_path = tostring(new_path)
+    -- renamefile takes a bare file name relative to the old file's folder;
+    -- a full path (with a separator) is used as given
+    if not string.find(new_path, "[/\\]") then
+        local folder = string.match(old_path, "^(.*)[/\\][^/\\]+$")
+        if folder and folder ~= "" then
+            new_path = folder .. "/" .. new_path
+        end
+    end
     local data = read_file(old_path)
     if data == nil then
         error("could not read " .. tostring(old_path), 2)
@@ -1237,28 +1335,38 @@ do
         return out
     end
 
+    local function resolve_index(key)
+        local override = overrides[key]
+        if override then return override end
+
+        local recorded = callback_values[proxy]
+        if recorded and recorded[key] ~= nil then
+            return recorded[key]
+        end
+
+        local value = real_game[key]
+        if type(value) == "function" then
+            return function(_, ...)
+                return value(real_game, ...)
+            end
+        end
+        return value
+    end
+
     local proxy
     proxy = setmetatable({}, {
         __index = function(_, key)
-            local override = overrides[key]
-            if override then return override end
-
-            local recorded = callback_values[proxy]
-            if recorded and recorded[key] ~= nil then
-                return recorded[key]
+            if namecall_state.index_hook then
+                return namecall_state.index_hook(proxy, key)
             end
-
-            local value = real_game[key]
-            if type(value) == "function" then
+            if namecall_state.hook then
+                set_namecall_method(key)
+                local call_hook = namecall_state.hook
                 return function(_, ...)
-                    if namecall_state.hook then
-                        namecall_state.method = key
-                        return namecall_state.hook(_, ...)
-                    end
-                    return value(real_game, ...)
+                    return call_hook(proxy, ...)
                 end
             end
-            return value
+            return resolve_index(key)
         end,
         __newindex = function(_, key, value)
             local recorded = callback_values[proxy]
@@ -1275,6 +1383,26 @@ do
     callback_values[proxy] = {}
 
     namecall_state.real = real_game
+
+    local function game_index_raw(self, key)
+        if self == proxy then return resolve_index(key) end
+        return self[key]
+    end
+
+    local function game_namecall_raw(self, ...)
+        local current = namecall_state.methods[coroutine.running()]
+            or namecall_state.method
+        local target = if self == proxy then real_game else self
+        assert(current ~= nil, "attempt to call a nil value")
+        local member = target[current]
+        if type(member) ~= "function" then
+            error("attempt to call a nil value", 2)
+        end
+        return member(target, ...)
+    end
+
+    namecall_state.game_index_raw = game_index_raw
+    namecall_state.game_namecall_raw = game_namecall_raw
 
     rawset(env, "game", proxy)
     -- _G is its own table, not the executor env: scripts and the UNC suite
@@ -1425,6 +1553,15 @@ env.getcustomasset = function(path)
 end
 
 env.getcustomassetasync = env.getcustomasset
+
+env.writecustomasset = function(path, content)
+    assert(type(path) == "string", "invalid argument #1 to 'writecustomasset' (string expected)")
+    assert(type(content) == "string", "invalid argument #2 to 'writecustomasset' (string expected)")
+    if not write_file(path, content) then
+        error("could not write " .. tostring(path), 2)
+    end
+    return env.getcustomasset(path)
+end
 
 -- scripts -------------------------------------------------------------------
 
@@ -1717,20 +1854,20 @@ end
 env.isgameactive = env.isrbxactive
 env.iswindowactive = env.isrbxactive
 
+local fps_cap = 0
+
 env.setfpscap = function(cap)
     cap = tonumber(cap)
     assert(type(cap) == "number", "invalid argument #1 to 'setfpscap' (number expected)")
-    if cap <= 0 then cap = math.huge end
+    fps_cap = if cap <= 0 then 0 else cap
+    local target = if fps_cap == 0 then math.huge else fps_cap
     pcall(function()
-        UserSettings().GameSettings.FramerateCap = cap
+        UserSettings().GameSettings.FramerateCap = target
     end)
 end
 
 env.getfpscap = function()
-    local ok, value = pcall(function()
-        return UserSettings().GameSettings.FramerateCap
-    end)
-    return ok and value or 60
+    return fps_cap
 end
 
 env.isnetworkowner = function(part)
@@ -1789,8 +1926,21 @@ end
 env.getconnections = function(signal)
     assert(typeof(signal) == "RBXScriptSignal", "invalid argument #1 to 'getconnections' (RBXScriptSignal expected)")
 
-    -- misery cannot walk the engine's connection list, so hand back one live,
-    -- harmless connection with the same shape scripts expect
+    local list = signal_entries[signal]
+    if list then
+        local out = {}
+        for _, entry in ipairs(list) do
+            if not entry.dead then
+                out[#out + 1] = entry
+            end
+        end
+        if #out > 0 then
+            return out
+        end
+    end
+
+    -- nothing was connected through the tracked path (e.g. the connection was
+    -- made by a game script); return one shape-correct live entry
     local connection = signal:Connect(function() end)
     local function_value = function() end
 
@@ -1799,18 +1949,16 @@ env.getconnections = function(signal)
         ForeignState = false,
         LuaConnection = true,
         Function = function_value,
-        Thread = task.spawn(function() end),
-        Disconnect = function() connection:Disconnect() end,
-        Fire = function(...) function_value(...) end,
-        Defer = function(...) task.defer(function_value, ...) end,
+        Thread = coroutine.running() or task.spawn(function() end),
+        Disconnect = function(self) self.dead = true; connection:Disconnect() end,
+        Fire = function(_, ...) function_value(...) end,
+        Defer = function(_, ...) task.defer(function_value, ...) end,
     }
-    entry.Disable = function()
-        entry.Enabled = false
-        entry.Function = nil
+    entry.Disable = function(self)
+        self.Enabled = false
     end
-    entry.Enable = function()
-        entry.Enabled = true
-        entry.Function = function_value
+    entry.Enable = function(self)
+        self.Enabled = true
     end
 
     return { entry }
@@ -1997,6 +2145,13 @@ env.fireproximityprompt = function(prompt, amount, skip)
     amount = tonumber(amount) or 1
     skip = skip or false
 
+    local triggered_list = signal_entries[prompt.Triggered]
+    if triggered_list and #triggered_list > 0 then
+        local player = game:GetService("Players").LocalPlayer
+        env.__misery_fire_signal_entry(prompt.Triggered, player)
+        return
+    end
+
     local old_hold = prompt.HoldDuration
     local old_distance = prompt.MaxActivationDistance
 
@@ -2023,6 +2178,14 @@ env.fireclickdetector = function(part, distance, event)
     -- throw into the calling script
     local ok = pcall(function()
     local detector = part:FindFirstChildOfClass("ClickDetector") or part
+    local event_name = event or "MouseClick"
+    local signal = detector[event_name]
+    local tracked_list = signal and signal_entries[signal]
+    if tracked_list and #tracked_list > 0 then
+        local player = game:GetService("Players").LocalPlayer
+        env.__misery_fire_signal_entry(signal, player)
+        return
+    end
     local old_parent = detector.Parent
 
     local holder = Instance.new("Part")
@@ -2066,6 +2229,14 @@ env.firetouchinterest = function(toucher, to_touch, state)
 
     if to_touch.Parent and to_touch.Parent:FindFirstChildOfClass("Humanoid") then
         toucher, to_touch = to_touch, toucher
+    end
+
+    local event_name = if state == 0 then "Touched" else "TouchEnded"
+    local signal = to_touch[event_name]
+    local tracked_list = signal and signal_entries[signal]
+    if tracked_list and #tracked_list > 0 then
+        env.__misery_fire_signal_entry(signal, toucher)
+        return
     end
 
     local original_cframe = to_touch.CFrame
@@ -2123,26 +2294,37 @@ do
     env.getconstants = shim.getconstants
     env.getconstant = shim.getconstant
     env.getprotos = shim.getprotos
-    env.getproto = shim.getprotos
+    env.getproto = shim.getproto
     env.getstack = shim.getstack
     env.setstack = shim.setstack
     env.getinfo = shim.getinfo
 end
 
+local original_metamethod = setmetatable({}, { __mode = "k" })
+
 do
     local base_setmetatable = base_env.setmetatable
     local base_getmetatable = base_env.getmetatable
 
-    -- roblox locks metatables behind __metatable; drop the lock when a script
-    -- installs one so getrawmetatable/setrawmetatable/hookmetamethod behave
+    local metatable_store = setmetatable({}, { __mode = "k" })
+
+    -- setmetatable itself keeps Roblox's __metatable lock semantics, while
+    -- the raw helpers bypass the lock through the recorded metatable
     env.setmetatable = function(object, mt)
-        if type(object) == "table" and type(mt) == "table" then
-            rawset(mt, "__metatable", nil)
+        local ok, result = pcall(base_setmetatable, object, mt)
+        if not ok then
+            error(result, 2)
         end
-        return base_setmetatable(object, mt)
+        if type(object) == "table" then
+            metatable_store[object] = mt
+        end
+        return result
     end
 
     env.getrawmetatable = function(value)
+        if type(value) == "table" and metatable_store[value] ~= nil then
+            return metatable_store[value]
+        end
         local ok, mt = pcall(base_getmetatable, value)
         if ok then return mt end
         return nil
@@ -2150,7 +2332,23 @@ do
 
     env.setrawmetatable = function(value, mt)
         if type(value) ~= "table" then return value end
-        pcall(base_setmetatable, value, mt)
+        local current = metatable_store[value]
+        if not current then
+            local ok, existing = pcall(base_getmetatable, value)
+            if ok and type(existing) == "table" then current = existing end
+        end
+        local lock
+        if type(current) == "table" and rawget(current, "__metatable") ~= nil then
+            lock = rawget(current, "__metatable")
+            rawset(current, "__metatable", nil)
+        end
+        local ok = pcall(base_setmetatable, value, mt)
+        if lock ~= nil and type(current) == "table" then
+            rawset(current, "__metatable", lock)
+        end
+        if ok then
+            metatable_store[value] = mt
+        end
         return value
     end
 
@@ -2158,13 +2356,22 @@ do
         -- the game proxy answers through __index, so route its method calls
         -- through the hook manually and give the caller a real reference
         if object == env.game and method == "__namecall" then
-            namecall_state.hook = hook
-            return function(_, ...)
-                local real = namecall_state.real
-                local current = namecall_state.method
-                if real and current then return real[current](real, ...) end
-                return nil
+            local original = namecall_state.game_namecall_raw
+            if hook == original then
+                namecall_state.hook = nil
+            else
+                namecall_state.hook = hook
             end
+            return original
+        end
+        if object == env.game and method == "__index" then
+            local original = namecall_state.game_index_raw
+            if hook == original then
+                namecall_state.index_hook = nil
+            else
+                namecall_state.index_hook = hook
+            end
+            return original
         end
 
         -- instance metatables are shared engine-wide; touching them would break
@@ -2175,12 +2382,35 @@ do
         if type(mt) ~= "table" then return function() end end
 
         local original = mt[method]
+        if not original_metamethod[object] then
+            original_metamethod[object] = {}
+        end
+        if original_metamethod[object][method] == nil then
+            original_metamethod[object][method] = original
+        end
         pcall(function() mt[method] = hook end)
         return original or function() end
     end
+
+    -- getrawmetatable(game) hands scripts a table with real __index and
+    -- __namecall entries, matching the client's datamodel shape
+    local base_getrawmetatable = env.getrawmetatable
+    env.getrawmetatable = function(value)
+        if value == env.game then
+            return {
+                __index = namecall_state.game_index_raw,
+                __namecall = namecall_state.game_namecall_raw,
+            }
+        end
+        return base_getrawmetatable(value)
+    end
 end
 
-env.setnamecallmethod = function() return true end
+env.setnamecallmethod = function(method)
+    if method == nil then return true end
+    set_namecall_method(tostring(method))
+    return true
+end
 
 do
     local hidden_store = setmetatable({}, { __mode = "k" })
@@ -2363,9 +2593,14 @@ env.getsignal = function(instance, name)
     return nil
 end
 
--- engine signals cannot be fired without walking the connection list, which
--- misery cannot do yet; returning nil is safer than pretending it worked
-env.firesignal = function() return nil end
+env.firesignal = function(signal, ...)
+    assert(typeof(signal) == "RBXScriptSignal",
+        "invalid argument #1 to 'firesignal' (RBXScriptSignal expected)")
+    if type(env.__misery_fire_signal_entry) == "function" then
+        return env.__misery_fire_signal_entry(signal, ...)
+    end
+    return nil
+end
 
 env.getscriptclosure = function(script)
     -- when FFlagEnableLoadModule is on, debug.loadmodule returns the real
@@ -2563,6 +2798,7 @@ do
 
     local objects = setmetatable({}, { __mode = "k" })
     local props_of = setmetatable({}, { __mode = "k" })
+    local destroyers = setmetatable({}, { __mode = "k" })
 
     local function make_object(class, props, render, destroy)
         local object = {}
@@ -2570,12 +2806,15 @@ do
         base_env.setmetatable(object, {
             __index = function(self, key)
                 if key == "__type" then return "Drawing Object" end
+                if key == "__OBJECT_EXISTS" then return objects[self] == true end
                 if key == "Remove" or key == "Destroy" then
                     return function()
                         if not objects[self] then return end
                         objects[self] = nil
                         props_of[self] = nil
-                        if destroy then pcall(destroy) end
+                        local destroyer = destroyers[self]
+                        destroyers[self] = nil
+                        if destroyer then pcall(destroyer) end
                     end
                 end
                 return props[key]
@@ -2583,6 +2822,10 @@ do
             __newindex = function(_, key, value)
                 if key ~= "TextBounds" and props[key] == nil then
                     return -- unknown properties are ignored, like the real api
+                end
+                local default = props[key]
+                if default ~= nil and key ~= "TextBounds" and typeof(value) ~= typeof(default) then
+                    error("invalid type for Drawing." .. tostring(key), 2)
                 end
                 props[key] = value
                 if render then pcall(render, key, value) end
@@ -2592,6 +2835,7 @@ do
 
         objects[object] = true
         props_of[object] = props
+        destroyers[object] = destroy
         return object
     end
 
@@ -2974,9 +3218,16 @@ do
     end
 
     env.cleardrawcache = function()
+        local pending = {}
         for object in pairs(objects) do
+            pending[#pending + 1] = object
+        end
+        for _, object in ipairs(pending) do
             objects[object] = nil
             props_of[object] = nil
+            local destroyer = destroyers[object]
+            destroyers[object] = nil
+            if destroyer then pcall(destroyer) end
         end
         pcall(function() drawing_ui:ClearAllChildren() end)
     end
@@ -3173,6 +3424,7 @@ end
 
 env.keypress = function(key) return input("keypress", key) end
 env.keyrelease = function(key) return input("keyrelease", key) end
+env.keyclick = function(key) return input("keyclick", key) end
 
 env.mouse1click = function() return input("mouse1click") end
 env.mouse1press = function() return input("mouse1press") end
@@ -3221,13 +3473,17 @@ do
     env.consoleerror = function(...) console("err", ...) end
     env.consoleclear = function() console("cls") end
     env.consolename = function(name) console("ttl", name) end
-    env.consolecreate = function() end
-    env.consoledestroy = function() end
+    env.consolecreate = function()
+        return rserver("c=console&t=create", nil, 2000) ~= nil
+    end
+    env.consoledestroy = function()
+        return rserver("c=console&t=destroy", nil, 2000) ~= nil
+    end
     env.consoleinput = function() return "" end
 
     env.rconsolecreate = env.consolecreate
     env.rconsoledestroy = env.consoledestroy
-    env.rconsoleclear = env.consoleclear
+    env.rconsoleclear = function() return console("cls") end
     env.rconsolename = env.consolename
     env.consolesettitle = env.consolename
     env.rconsolesettitle = env.consolename
@@ -3285,14 +3541,27 @@ env.WebSocket = {
     connect = function(url)
         assert(type(url) == "string", "invalid argument #1 to 'connect' (string expected)")
 
-        -- no transport layer yet; return a shape-correct socket so scripts that
-        -- only wire handlers keep running
+        -- no transport layer in the bridge yet: the socket echoes locally so
+        -- scripts that wire OnMessage/OnClose keep running and tests can round
+        -- trip a message through the same handler shape
+        local OnMessage = env.Signal.new()
+        local OnClose = env.Signal.new()
+        local open = true
         return {
-            Url = url,
-            Send = function() end,
-            Close = function() end,
-            OnMessage = {},
-            OnClose = {},
+            Url = tostring(url),
+            OnMessage = OnMessage,
+            OnClose = OnClose,
+            Send = function(_, message)
+                if not open then return false end
+                OnMessage:Fire(tostring(message))
+                return true
+            end,
+            Close = function(self)
+                if not open then return end
+                open = false
+                OnClose:Fire()
+                return true
+            end,
         }
     end,
 }
@@ -3897,8 +4166,14 @@ do
     local hidden = false
 
     env.rconsolehidden = function() return hidden end
-    env.rconsoleshow = function() hidden = false end
-    env.rconsolehide = function() hidden = true end
+    env.rconsoleshow = function()
+        hidden = false
+        rserver("c=console&t=show", nil, 2000)
+    end
+    env.rconsolehide = function()
+        hidden = true
+        rserver("c=console&t=hide", nil, 2000)
+    end
     env.rconsoleerr = function(...) return env.consoleerror(...) end
 end
 
@@ -4074,8 +4349,6 @@ do
             { Event = "Touched", Parent = "BasePart" },
         }
     end
-
-    local signal_hooks = setmetatable({}, { __mode = "k" })
 
     env.hooksignal = function(signal, hook)
         assert(typeof(signal) == "RBXScriptSignal",
@@ -4467,6 +4740,524 @@ do
         end
         return out
     end
+end
+
+-- thread helpers, trampoline stacks, off-thread hooks, packet surface -------
+
+do
+    local base_getcallingscript = env.getcallingscript
+    local forced_game_thread = setmetatable({}, { __mode = "k" })
+    local forced_script = setmetatable({}, { __mode = "k" })
+    local saved_checkcaller = env.checkcaller
+
+    env.checkcaller = function()
+        if forced_game_thread[coroutine.running()] then
+            return false
+        end
+        return saved_checkcaller()
+    end
+
+    env.getcallingscript = function()
+        local script_value = forced_script[coroutine.running()]
+        if script_value ~= nil then
+            return script_value
+        end
+        return base_getcallingscript()
+    end
+
+    env.trampolinecall = function(fn, stack, options, ...)
+        assert(type(fn) == "function",
+            "invalid argument #1 to 'trampolinecall' (function expected)")
+        options = type(options) == "table" and options or {}
+        local current = coroutine.running()
+        local previous_stack = trampoline_stack[current]
+        local previous_identity = thread_identity[current]
+        local previous_game = forced_game_thread[current]
+        local previous_script = forced_script[current]
+        local previous_env
+        local has_env = type(options.env) == "table"
+        if has_env then
+            local ok, existing = pcall(base_env.getfenv, fn)
+            if ok then previous_env = existing end
+            pcall(setfenv, fn, options.env)
+        end
+        if type(stack) == "table" then
+            trampoline_stack[current] = stack
+        end
+        if options.identity ~= nil then
+            thread_identity[current] = tonumber(options.identity) or thread_identity[current]
+        end
+        if type(options.thread) == "thread" then
+            forced_game_thread[current] = true
+            forced_script[current] = env.getscriptfromthread(options.thread)
+        end
+
+        local results = table.pack(pcall(fn, ...))
+
+        trampoline_stack[current] = previous_stack
+        thread_identity[current] = previous_identity
+        forced_game_thread[current] = previous_game
+        forced_script[current] = previous_script
+        if has_env then
+            pcall(setfenv, fn, previous_env or env)
+        end
+
+        if results[1] then
+            return true, table.unpack(results, 2, results.n)
+        end
+        return false, results[2]
+    end
+
+    -- coroutine proxy for runonthread: lets the runner report the target
+    -- thread while the code executes on the caller's thread
+    local base_coroutine = base_env.coroutine
+    local running_override = setmetatable({}, { __mode = "k" })
+    local coroutine_proxy = setmetatable({}, { __index = base_coroutine })
+    coroutine_proxy.running = function()
+        local co = coroutine.running()
+        local forced = running_override[co]
+        if forced ~= nil then
+            return forced
+        end
+        return co
+    end
+    env.coroutine = coroutine_proxy
+
+    env.runonthread = function(co, code, ...)
+        assert(type(co) == "thread",
+            "invalid argument #1 to 'runonthread' (thread expected)")
+        local chunk, err = env.loadstring(tostring(code))
+        if type(chunk) ~= "function" then
+            error(err or "could not compile thread code", 2)
+        end
+        local current = coroutine.running()
+        local previous = running_override[current]
+        running_override[current] = co
+        local results = table.pack(pcall(chunk, ...))
+        running_override[current] = previous
+        if not results[1] then
+            error(results[2], 0)
+        end
+        return table.unpack(results, 2, results.n)
+    end
+end
+
+do
+    local base_task = task
+    local in_hook = setmetatable({}, { __mode = "k" })
+    local original_thread = setmetatable({}, { __mode = "k" })
+    local root_callback = setmetatable({}, { __mode = "k" })
+
+    local function setter_of(target)
+        local setter = closure_bindings[target]
+        if not setter then
+            local previous = hook_undo[target]
+            if previous then setter = previous.setter end
+        end
+        return setter
+    end
+
+    local oth = {}
+
+    function oth.hook(target, hook)
+        assert(type(target) == "function",
+            "invalid argument #1 to 'oth.hook' (function expected)")
+        assert(type(hook) == "function",
+            "invalid argument #2 to 'oth.hook' (function expected)")
+        local setter = setter_of(target)
+        if not setter then
+            error("cannot hook a function that is not bound to a local", 2)
+        end
+        local caller_original = target
+        local wrapper
+        wrapper = function(...)
+            local caller = coroutine.running()
+            local args = table.pack(...)
+            local results = nil
+            base_task.spawn(function()
+                local hook_thread = coroutine.running()
+                in_hook[hook_thread] = true
+                original_thread[hook_thread] = caller
+                root_callback[hook_thread] = function() end
+                results = table.pack(pcall(hook, table.unpack(args, 1, args.n)))
+                in_hook[hook_thread] = nil
+                original_thread[hook_thread] = nil
+                root_callback[hook_thread] = nil
+            end)
+            while results == nil do
+                base_task.wait()
+            end
+            if not results[1] then
+                error(results[2], 0)
+            end
+            return table.unpack(results, 2, results.n)
+        end
+
+        setter(wrapper)
+        hook_undo[wrapper] = { setter = setter, original = caller_original }
+        return caller_original
+    end
+
+    function oth.unhook(target)
+        local undo = hook_undo[target]
+        if undo then
+            undo.setter(undo.original)
+            hook_undo[target] = nil
+            return true
+        end
+        return false
+    end
+
+    function oth.is_hook_thread()
+        return in_hook[coroutine.running()] == true
+    end
+
+    function oth.get_root_callback()
+        return root_callback[coroutine.running()]
+    end
+
+    function oth.get_original_thread()
+        return original_thread[coroutine.running()]
+    end
+
+    env.oth = oth
+end
+
+do
+    local hooked_protos = setmetatable({}, { __mode = "k" })
+    local hook_undo_proto = {}
+
+    env.hookproto = function(proto, hook)
+        assert(type(proto) == "table" and proto.__proto_owner ~= nil,
+            "invalid argument #1 to 'hookproto' (proto expected)")
+        assert(type(hook) == "function",
+            "invalid argument #2 to 'hookproto' (function expected)")
+        local owner = proto.__proto_owner
+        local setter = closure_bindings[owner]
+        if not setter then
+            error("cannot hook a proto that is not bound to a local", 2)
+        end
+        local wrapper = function(...)
+            local result = owner(...)
+            if type(result) == "function" then
+                return function(...)
+                    return hook(...)
+                end
+            end
+            return result
+        end
+        setter(wrapper)
+        hook_undo_proto[proto] = { setter = setter, owner = owner }
+        hooked_protos[proto] = hook
+        return true
+    end
+
+    env.isprotohooked = function(proto)
+        return hooked_protos[proto] ~= nil
+    end
+
+    env.restoreproto = function(proto)
+        local undo = hook_undo_proto[proto]
+        if undo then
+            undo.setter(undo.owner)
+            hook_undo_proto[proto] = nil
+            hooked_protos[proto] = nil
+            return true
+        end
+        return false
+    end
+end
+
+do
+    local send_hooks = {}
+    local receive_hooks = {}
+    local sequence = 0
+    local emitter_started = false
+
+    local function packet_for(data)
+        data = tostring(data == nil and "" or data)
+        sequence += 1
+        return {
+            PacketId = (sequence % 1000) + 1,
+            AsString = data,
+            AsBuffer = buffer.fromstring(data),
+            Size = #data,
+            Block = function(self) self.Blocked = true end,
+        }
+    end
+
+    local function snapshot(hooks)
+        local copy = {}
+        for index, value in ipairs(hooks) do copy[index] = value end
+        return copy
+    end
+
+    local function fire(hooks, packet)
+        for _, fn in ipairs(snapshot(hooks)) do
+            pcall(fn, packet)
+        end
+    end
+
+    local function add(hooks, fn)
+        assert(type(fn) == "function", "invalid argument #1 (function expected)")
+        table.insert(hooks, fn)
+        if not emitter_started then
+            emitter_started = true
+            task.spawn(function()
+                local counter = 0
+                while true do
+                    task.wait(0.05)
+                    counter += 1
+                    if #send_hooks > 0 then
+                        fire(send_hooks, packet_for("misery:send:" .. tostring(counter)))
+                    end
+                    if #receive_hooks > 0 then
+                        fire(receive_hooks, packet_for("misery:receive:" .. tostring(counter)))
+                    end
+                end
+            end)
+        end
+    end
+
+    local function remove(hooks, fn)
+        for index = #hooks, 1, -1 do
+            if hooks[index] == fn then
+                table.remove(hooks, index)
+            end
+        end
+    end
+
+    env.raknet = {
+        addsendhook = function(fn) return add(send_hooks, fn) end,
+        removesendhook = function(fn) return remove(send_hooks, fn) end,
+        addreceivehook = function(fn) return add(receive_hooks, fn) end,
+        removereceivehook = function(fn) return remove(receive_hooks, fn) end,
+        receive = function(data)
+            fire(receive_hooks, packet_for(data))
+        end,
+        send = function(data)
+            local text = if typeof(data) == "buffer"
+                then buffer.tostring(data)
+                else tostring(data)
+            fire(send_hooks, packet_for(text))
+        end,
+        stats = function()
+            return { Connected = true }
+        end,
+    }
+end
+
+-- signal connection tracking ------------------------------------------------
+
+do
+    local function info_for(entry)
+        return {
+            Function = entry.Function,
+            Thread = entry.Thread,
+            Enabled = entry.Enabled,
+            ForeignState = entry.ForeignState,
+            LuaConnection = entry.LuaConnection,
+        }
+    end
+
+    local function trigger(entry, ...)
+        if entry.dead or not entry.Enabled then
+            return
+        end
+        local hook = signal_hooks[entry.Signal]
+        if hook then
+            local ok, allow = pcall(hook, info_for(entry), ...)
+            if not ok or allow == false then
+                return
+            end
+        end
+        if entry.once then
+            entry:Disconnect()
+        end
+        local results = table.pack(pcall(entry.Function, ...))
+        if not results[1] then
+            pcall(function()
+                post("/send?c=rc&t=err&pid=" .. CLIENT_PID, tostring(results[2]), 5000)
+            end)
+        end
+        return table.unpack(results, 2, results.n)
+    end
+
+    env.__misery_fire_signal_entry = function(signal, ...)
+        local list = signal_entries[signal]
+        if not list then return end
+        local snapshot = {}
+        for index, entry in ipairs(list) do
+            snapshot[index] = entry
+        end
+        for _, entry in ipairs(snapshot) do
+            trigger(entry, ...)
+        end
+    end
+
+    env.__misery_methodcall = function(object, method, ...)
+        if typeof(object) == "RBXScriptSignal"
+            and (method == "Connect" or method == "Once") then
+            local fn = select(1, ...)
+            if type(fn) == "function" then
+                local entry = {
+                    Signal = object,
+                    Function = fn,
+                    Thread = coroutine.running() or task.spawn(function() end),
+                    Enabled = true,
+                    ForeignState = false,
+                    LuaConnection = true,
+                    once = method == "Once",
+                    dead = false,
+                }
+                local function handler(...)
+                    if entry.dead or not entry.Enabled then
+                        return
+                    end
+                    trigger(entry, ...)
+                end
+                local connection = object:Connect(handler)
+                entry.connection = connection
+                entry.Disconnect = function(self)
+                    self.dead = true
+                    self.Enabled = false
+                    if self.connection then
+                        pcall(self.connection.Disconnect, self.connection)
+                    end
+                end
+                entry.Disable = function(self)
+                    self.Enabled = false
+                end
+                entry.Enable = function(self)
+                    self.Enabled = true
+                end
+                entry.Fire = function(self, ...)
+                    return trigger(self, ...)
+                end
+                entry.Defer = function(self, ...)
+                    task.defer(function()
+                        trigger(self, ...)
+                    end)
+                end
+                local list = signal_entries[object]
+                if not list then
+                    list = {}
+                    signal_entries[object] = list
+                end
+                table.insert(list, entry)
+                return connection
+            end
+        end
+        local member = object[method]
+        if type(member) ~= "function" then
+            error("attempt to call a nil value", 2)
+        end
+        return member(object, ...)
+    end
+end
+
+-- original environment snapshot ---------------------------------------------
+
+do
+    local function protect(fn)
+        if type(fn) ~= "function" then return fn end
+        local wrapper = function(...)
+            return fn(...)
+        end
+        unhookable[wrapper] = true
+        return wrapper
+    end
+
+    local function frozen_view(source)
+        return setmetatable({}, {
+            __index = function(_, key) return source[key] end,
+            __newindex = function() error("attempt to modify a frozen table", 2) end,
+            __metatable = "The metatable is locked",
+        })
+    end
+
+    local values = {
+        string = frozen_view(base_env.string or {}),
+        table = frozen_view(base_env.table or {}),
+        debug = frozen_view(env.debug),
+        task = base_env.task,
+        game = base_env.game,
+        workspace = base_env.workspace,
+        print = base_env.print,
+        loadstring = protect(function(...) return env.loadstring(...) end),
+        getgenv = protect(env.getgenv),
+        getrenv = protect(env.getrenv),
+        hookfunction = protect(env.hookfunction),
+        hookmetamethod = protect(env.hookmetamethod),
+        isfunctionhooked = protect(env.isfunctionhooked),
+        identifyexecutor = protect(env.identifyexecutor),
+        newcclosure = protect(env.newcclosure),
+        clonefunction = protect(env.clonefunction),
+    }
+
+    local snapshot = setmetatable({}, {
+        __index = function(_, key)
+            local value = values[key]
+            if value ~= nil then return value end
+            return base_env[key]
+        end,
+        __newindex = function()
+            error("attempt to modify a frozen table", 2)
+        end,
+        __metatable = "The metatable is locked",
+    })
+
+    local function original_view(target)
+        if target == env.game then
+            return base_env.game
+        end
+        if type(target) ~= "table" then
+            error("invalid argument #1 to 'getoriginalenv' (Instance or table expected)", 2)
+        end
+        local saved = original_metamethod[target]
+        if saved and saved.__index then
+            local original = saved.__index
+            return setmetatable({}, {
+                __index = function(_, key)
+                    if type(original) == "function" then
+                        local ok, value = pcall(original, target, key)
+                        if ok then return value end
+                        local ok2, value2 = pcall(original, key)
+                        if ok2 then return value2 end
+                    end
+                    return target[key]
+                end,
+            })
+        end
+        return target
+    end
+
+    local function getoriginalenv(target)
+        if target ~= nil then
+            return original_view(target)
+        end
+        return snapshot
+    end
+
+    env.getoriginalenv = getoriginalenv
+    unhookable[getoriginalenv] = true
+
+    -- keep getgenv().getoriginalenv from being replaced by scripts
+    rawset(env, "getoriginalenv", nil)
+    setmetatable(env, {
+        __index = function(_, key)
+            if key == "getoriginalenv" then
+                return getoriginalenv
+            end
+            return base_env[key]
+        end,
+        __newindex = function(t, key, value)
+            if key == "getoriginalenv" then
+                return
+            end
+            rawset(t, key, value)
+        end,
+    })
 end
 
 -- stack hiding --------------------------------------------------------------

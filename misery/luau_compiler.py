@@ -1722,6 +1722,7 @@ class FuncState:
         self.global_consts = set()  # const indices that name a global
         self.internal_consts = set()  # const indices added by instrumentation
         self.instrument = False     # emit debug helper calls in this function
+        self._in_tracked_rewrite = False
         self.lines: List[int] = []  # source line per code word
         self.current_line = 1
         self.linedefined = 1
@@ -2227,6 +2228,9 @@ class FuncState:
         child.current_line = child.linedefined
         for p in node.params:
             child.add_local(p)
+        if child.instrument:
+            for index, name in enumerate(node.params):
+                child._emit_bind(index, name)
         child.compile_block(node.body, top_level=False)
         if not child.code or self._decoded_op(child.code[-1]) != OP["RETURN"]:
             child.emit_abc("RETURN", 0, 1)
@@ -2404,6 +2408,23 @@ class FuncState:
         self.bind(skip)
         self.free_to(base)
 
+    def _emit_namecall(self, method: str):
+        """Record the method name a NAMECALL is about to dispatch."""
+        base = self.freereg
+        freg = self.alloc_reg()
+        mreg = self.alloc_reg()
+        self.emit_abc("GETGLOBAL", freg, 0, 0)
+        k = self.str_const("__misery_namecall")
+        self.internal_consts.add(k)
+        self.emit_aux(k)
+        mk = self.str_const(method)
+        self.emit_loadk(mreg, mk)
+        skip = self.new_label()
+        self.emit_jump("JUMPIFNOT", freg, skip)
+        self.emit_abc("CALL", freg, 2, 1)
+        self.bind(skip)
+        self.free_to(base)
+
     def _emit_protos(self, reg: int, count: int):
         """Record how many nested source functions a closure contains."""
         base = self.freereg
@@ -2434,6 +2455,18 @@ class FuncState:
         line = getattr(node, "line", None)
         if line:
             self.current_line = int(line)
+        if (node.method in ("Connect", "Once") and self.instrument
+                and not self._in_tracked_rewrite):
+            self._in_tracked_rewrite = True
+            try:
+                rewritten = Call(
+                    Name("__misery_methodcall"),
+                    [node.func, String(node.method)] + list(node.args),
+                    method=None,
+                )
+                return self.compile_call(rewritten, nresults)
+            finally:
+                self._in_tracked_rewrite = False
         freg = self.alloc_reg()
         if node.method is not None:
             # object lives in the call base register; NAMECALL needs the
@@ -2457,6 +2490,8 @@ class FuncState:
                     areg = self.alloc_reg()
                     self.compile_expr_into(a, areg)
                     nargs += 1
+            if self.instrument:
+                self._emit_namecall(node.method)
             k = self.str_const(node.method)
             self.emit_abc("NAMECALL", freg, freg, 0)
             self.emit_aux(k)
@@ -2602,6 +2637,7 @@ class FuncState:
         if self.instrument:
             for i in range(n):
                 self._emit_stack_set(base + i, base + i + 1)
+                self._emit_bind(base + i, st.names[i])
 
     def compile_assign(self, st: Assign):
         base = self.freereg

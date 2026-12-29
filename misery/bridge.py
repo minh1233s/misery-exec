@@ -321,6 +321,79 @@ class Bridge:
             return ""
 
     @staticmethod
+    def _input(kind: str, a: str = "", b: str = "") -> bool:
+        """Synthesize keyboard/mouse input through the Win32 input queue."""
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            KEYEVENTF_KEYUP = 0x0002
+            MOUSEEVENTF_MOVE = 0x0001
+            MOUSEEVENTF_LEFTDOWN = 0x0002
+            MOUSEEVENTF_LEFTUP = 0x0004
+            MOUSEEVENTF_RIGHTDOWN = 0x0008
+            MOUSEEVENTF_RIGHTUP = 0x0010
+            MOUSEEVENTF_MIDDLEDOWN = 0x0020
+            MOUSEEVENTF_MIDDLEUP = 0x0040
+            MOUSEEVENTF_WHEEL = 0x0800
+
+            def number(value, default=0):
+                try:
+                    return int(float(value))
+                except (TypeError, ValueError):
+                    return default
+
+            def key(vk, up=False):
+                scan = user32.MapVirtualKeyW(vk, 0)
+                user32.keybd_event(vk, scan, KEYEVENTF_KEYUP if up else 0, 0)
+
+            if kind in ("keypress", "keyrelease", "keyclick"):
+                vk = number(a)
+                if vk <= 0:
+                    return False
+                pressed = kind in ("keypress", "keyclick")
+                released = kind in ("keyrelease", "keyclick")
+                if pressed:
+                    key(vk, False)
+                if kind == "keyclick":
+                    time.sleep(0.02)
+                if released:
+                    key(vk, True)
+                return True
+            if kind in ("mouse1click", "mouse1press", "mouse1release",
+                        "mouse2click", "mouse2press", "mouse2release",
+                        "mouse3click", "mouse3press", "mouse3release"):
+                if kind.startswith("mouse1"):
+                    down, up = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
+                elif kind.startswith("mouse2"):
+                    down, up = MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP
+                else:
+                    down, up = MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP
+                pressed = "click" in kind or "press" in kind
+                released = "click" in kind or "release" in kind
+                if pressed:
+                    user32.mouse_event(down, 0, 0, 0, 0)
+                if "click" in kind:
+                    time.sleep(0.02)
+                if released:
+                    user32.mouse_event(up, 0, 0, 0, 0)
+                return True
+            if kind == "mousemoveabs":
+                user32.SetCursorPos(number(a), number(b))
+                return True
+            if kind == "mousemoverel":
+                user32.mouse_event(MOUSEEVENTF_MOVE, number(a), number(b), 0, 0)
+                return True
+            if kind == "mousescroll":
+                amount = number(a)
+                delta = 120 if amount > 0 else -120
+                user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, delta, 0)
+                return True
+            return False
+        except Exception:
+            return False
+
+    @staticmethod
     def _http_request(q, body: bytes):
         import urllib.error
         import urllib.request
@@ -502,10 +575,13 @@ class Bridge:
             if cmd == "lf":
                 try:
                     base = self._path_for(one("p")).resolve()
+                    recursive = one("r").lower() in ("1", "true", "yes")
+                    root = _WORKSPACE.resolve()
                     entries = []
-                    for entry in base.iterdir():
+                    iterator = base.rglob("*") if recursive else base.iterdir()
+                    for entry in iterator:
                         try:
-                            entries.append(entry.relative_to(_WORKSPACE.resolve()).as_posix())
+                            entries.append(entry.relative_to(root).as_posix())
                         except ValueError:
                             continue
                 except OSError:
@@ -557,8 +633,22 @@ class Bridge:
                 return 200, b"ok"
 
             if cmd == "cas":
-                name = self._path_for(one("p")).name or "asset"
-                return 200, ("rbxasset://" + name).encode()
+                src = self._path_for(one("p"))
+                name = src.name or "asset"
+                target_name = "misery_" + name
+                try:
+                    exe = getattr(self.injector, "_exe_path", "") or ""
+                    if not exe:
+                        exe = self.injector.mem.process_image_path(self.injector.pid) or ""
+                    if exe and src.is_file():
+                        content = Path(exe).parent / "content"
+                        if content.is_dir():
+                            import shutil
+
+                            shutil.copyfile(src, content / target_name)
+                except Exception:
+                    pass
+                return 200, ("rbxasset://" + target_name).encode()
 
             if cmd == "hwid":
                 return 200, self._hwid().encode()
@@ -662,7 +752,48 @@ class Bridge:
                 self.requeue(reason=body.decode("utf-8", "replace") or one("e"))
                 return 200, b"ok"
 
-            if cmd in ("um", "lm", "mrst", "lmflag", "input", "mem"):
+            if cmd == "console":
+                kind = one("t", "create")
+                try:
+                    import ctypes
+
+                    k32 = ctypes.windll.kernel32
+                    u32 = ctypes.windll.user32
+                    hwnd = k32.GetConsoleWindow()
+                    if kind == "create":
+                        if not hwnd:
+                            k32.AllocConsole()
+                            hwnd = k32.GetConsoleWindow()
+                        if hwnd:
+                            u32.ShowWindow(hwnd, 5)
+                            u32.SetForegroundWindow(hwnd)
+                    elif kind == "destroy":
+                        if hwnd:
+                            u32.ShowWindow(hwnd, 0)
+                    elif kind == "show":
+                        if hwnd:
+                            u32.ShowWindow(hwnd, 5)
+                            u32.SetForegroundWindow(hwnd)
+                    elif kind == "hide":
+                        if hwnd:
+                            u32.ShowWindow(hwnd, 0)
+                except Exception as exc:
+                    return 500, str(exc).encode()
+                return 200, b"ok"
+
+            if cmd == "input":
+                hwnd = getattr(self.injector, "hwnd", 0)
+                if hwnd:
+                    try:
+                        win.restore_if_minimized(hwnd)
+                        ctypes = __import__("ctypes")
+                        ctypes.windll.user32.SetForegroundWindow(hwnd)
+                    except Exception:
+                        pass
+                ok = self._input(one("t"), one("a"), one("b"))
+                return (200, b"ok") if ok else (500, b"")
+
+            if cmd in ("um", "lm", "mrst", "lmflag", "mem"):
                 return 200, b"ok"
 
             return 404, b"unknown command"
