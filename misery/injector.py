@@ -355,6 +355,18 @@ class Injector:
                 self.injected = True
                 if verbose:
                     print(f"[misery] bridge alive: CoreGui/{self.folder}")
+                # The injected chunk has been compiled and is running; restore
+                # the pristine locale bytecode now.  Leaving our allocated
+                # buffer wired into the CoreGui module makes the client read
+                # freed memory when it tears the DataModel down on leave,
+                # which is the leave-game crash.
+                if latest_revert is not None:
+                    try:
+                        latest_revert()
+                    except Exception:
+                        pass
+                    latest_revert = None
+                self._locale_clean = True
                 _dump_offsets_on_attach(self)
                 return True
 
@@ -387,6 +399,10 @@ class Injector:
         server that is no longer running, so this is called on shutdown.  All
         failures are non-fatal: the game may already be closing.
         """
+        if getattr(self, "_locale_clean", False):
+            if verbose:
+                print("[misery] pristine en-us locale already restored")
+            return True
         try:
             game = self.current_game(timeout=2.0)
             if not game:
