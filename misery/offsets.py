@@ -131,19 +131,23 @@ class scriptcontext:
     lua_vm_stride = 0x320
 
 
-PRIMARY_OFFSETS_URL = (
-    "https://getvexor.fyi/offsets.hpp"
+# Credoxy auto-updated dumps are the primary source.  The key is sent as
+# X-API-Key on every request to the Credoxy host; separate headers carry
+# different halves of the offset set (world/instance vs external models).
+CREDOXY_BASE = os.environ.get(
+    "MISERY_CREDOXY_URL", "https://offsets.credosdev.lol"
+).rstrip("/")
+CREDOXY_KEY = os.environ.get(
+    "MISERY_CREDOXY_KEY", "credoxy_c387e4b43b6cab17603b"
 )
+PRIMARY_OFFSETS_URL = f"{CREDOXY_BASE}/api/preview/latest/offsets.hpp"
 SECONDARY_OFFSETS_URLS = (
-    "https://nexus-auth.nexusunderground.workers.dev/offsets/latest/offsets.hpp",
-    "https://heliynn.github.io/offsets.hpp",
+    f"{CREDOXY_BASE}/api/preview/latest/external.hpp",
 )
-FFLAGS_URL = (
-    "https://nexus-auth.nexusunderground.workers.dev/offsets/latest/fflags.hpp"
-)
+FFLAGS_URL = f"{CREDOXY_BASE}/api/preview/latest/fflags.hpp"
 
 OFFSETS_URL = os.environ.get("MISERY_OFFSETS_URL", PRIMARY_OFFSETS_URL)
-OFFSETS_TIMEOUT = float(os.environ.get("MISERY_OFFSETS_TIMEOUT", "8"))
+OFFSETS_TIMEOUT = float(os.environ.get("MISERY_OFFSETS_TIMEOUT", "12"))
 OFFLINE = os.environ.get("MISERY_OFFSETS_OFFLINE", "").lower() in (
     "1",
     "true",
@@ -206,9 +210,10 @@ _COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
 _TOKEN = re.compile(
     r"namespace\s+(?P<ns>[A-Za-z_]\w*)\s*\{"
     r"|(?P<close>\})"
-    r"|(?:(?:inline|static)\s+)*constexpr\s+uintptr_t\s+"
+    r"|(?:(?:inline|static)\s+)*(?:constexpr|const)\s+uintptr_t\s+"
     r"(?P<name>[A-Za-z_]\w*)\s*=\s*"
-    r"(?P<value>0x[0-9a-fA-F]+|\d+)\s*;"
+    r"(?:REBASE\s*\(\s*)?"
+    r"(?P<value>0x[0-9a-fA-F]+|\d+)\s*\)?\s*;"
 )
 _CLIENT_VERSION = re.compile(r'ClientVersion\s*=\s*"([^"]+)"')
 _VERSION_ID = re.compile(r"version-[0-9a-fA-F]+")
@@ -244,6 +249,14 @@ _FIELD_MAP: dict[tuple[str, str], tuple] = {
     ("datamodel", "scriptcontext"): (datamodel, "script_context"),
     ("datamodel", "requirebypass"): (datamodel, "require_bypass"),
     ("datamodel", "gameid_alt"): (datamodel, "game_id_alt"),
+    ("datamodel", "fakedm"): (datamodel, "pointer"),
+    ("datamodel", "datamodel"): (datamodel, "real"),
+    ("datamodel", "localplayer"): (player, "local_player"),
+    ("bytecode", "localscriptbytecode"): (script.localscript, "pointer"),
+    ("bytecode", "modulescriptbytecode"): (script.modulescript, "pointer"),
+    ("extraspace", "requirebypass"): (datamodel, "require_bypass"),
+    ("extraspace", "iscorescript"): (script.modulescript, "core_script"),
+    ("extraspace", "corestate"): (script.modulescript, "module_state"),
     ("fakedatamodel", "pointer"): (datamodel, "pointer"),
     ("fakedatamodel", "realdatamodel"): (datamodel, "real"),
     ("instance", "this"): (instance, "self_ptr"),
@@ -320,17 +333,26 @@ def parse_header(text: str) -> dict[str, dict[str, int]]:
             if stack:
                 stack.pop()
             continue
-        path = [part for part in stack if part != "offsets"]
+        # Credoxy headers wrap everything in `namespace Credoxy`; older feeds
+        # use `namespace offsets`.  Either wrapper is dropped so field names
+        # land in the same flat namespace keys the map expects.
+        path = [part for part in stack if part not in ("offsets", "credoxy")]
         namespace = ".".join(path) if path else "global"
         value = int(match.group("value"), 0)
-        if 0 <= value <= _UINT64:
+        # 0 means "not dumped" in Credoxy headers; never overwrite a good
+        # default with a missing value.
+        if 0 < value <= _UINT64:
             values.setdefault(namespace, {})[match.group("name")] = value
     return values
 
 
 def parse_client_version(text: str) -> str:
     match = _CLIENT_VERSION.search(text)
-    return match.group(1) if match else ""
+    if match:
+        return match.group(1)
+    # Credoxy headers carry `// version-<hash>` in the banner
+    version_id = _VERSION_ID.search(text)
+    return version_id.group(0) if version_id else ""
 
 
 def client_version_id(path: str) -> str:
@@ -397,8 +419,15 @@ def _source_urls() -> list[str]:
     return urls
 
 
+def _is_credoxy(url: str) -> bool:
+    return url.startswith(CREDOXY_BASE + "/") or "credosdev.lol" in url
+
+
 def _fetch(url: str, timeout: float) -> str:
-    request = urllib.request.Request(url, headers={"User-Agent": "misery/0.1"})
+    headers = {"User-Agent": "misery/0.1"}
+    if _is_credoxy(url) and CREDOXY_KEY:
+        headers["X-API-Key"] = CREDOXY_KEY
+    request = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return response.read().decode("utf-8", "replace")
 
@@ -415,7 +444,10 @@ def _header_layout(values: dict[str, dict[str, int]], source: str,
     """Bytecode struct layout described by one header, None if incomplete."""
     mod = {k.lower(): v for k, v in values.get("modulescript", {}).items()}
     bc = {k.lower(): v for k, v in values.get("bytecode", {}).items()}
-    module_bytecode = mod.get("bytecode")
+    # Credoxy puts the script bytecode fields under `Bytecode.*`
+    # (ModuleScriptByteCode / LocalScriptByteCode); older feeds use a
+    # ModuleScript namespace.  Accept either shape.
+    module_bytecode = mod.get("bytecode") or bc.get("modulescriptbytecode")
     pointer = bc.get("pointer")
     size = bc.get("size")
     if not module_bytecode or not pointer or not size:

@@ -14,7 +14,7 @@ local RunService = game:GetService("RunService")
 
 local about = {
     Name = "misery",
-    Version = "1.4.7",
+    Version = "1.4.8",
     Website = "https://github.com/misery",
 }
 
